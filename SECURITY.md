@@ -2,21 +2,21 @@
 
 ## Supported versions
 
-`auto-embed` is moving to the `2.x` line. On the `2.x` line only the newest minor
-release receives security fixes.
+`auto-embed` is moving to the `2.x` line. On the `2.x` line only the minor holding
+the `latest` release receives security fixes.
 
 | Version line | Supported |
 |---|---|
-| the newest `2.x` minor | Yes, from the `2.x` release that carries the `latest` dist-tag |
+| the `2.x` minor that holds the `latest` release | Yes, from that release onwards |
 | `1.2.x` | Yes, until a `2.x` release carries the `latest` dist-tag |
 | `< 1.2` | No |
 
 The trigger for both transitions is a registry event, not whatever an install
 happens to pick: **a `2.x` release carrying the `latest` dist-tag**. Before that
 event `1.2.x` stays supported; from the moment a `2.x` release holds `latest`,
-`1.2.x` is end-of-life and the newest `2.x` minor is the supported line, which
-means an earlier `2.x` minor stops receiving fixes as soon as a later one becomes
-the newest.
+`1.2.x` is end-of-life and the minor holding that release is the supported line,
+which means an earlier `2.x` minor stops receiving fixes as soon as a later one
+takes `latest`.
 
 One rule covers every artifact, however it was installed. A `2.x` release is
 supported only once it carries `latest`, and then only while it is the newest such

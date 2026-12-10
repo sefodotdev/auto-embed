@@ -160,10 +160,10 @@ one re-embed (see Breaking).
   `diff.removed` plus `orphanedPending`, both derived from the source's own
   lockfile. On a retarget it replaces every row it writes, deleting it first, so a
   row that already held that chunk under another destination's lock or under
-  another tool's write comes back with this plan's payload and nothing else. Rows it
-  does not write are left as they were. So a retarget does re-embed and replace
-  every chunk it writes, but the destination holds exactly this run's chunks only if
-  nothing else had written to it.
+  another tool's write comes back with this plan's payload and nothing else. A row
+  this run neither writes nor deletes is left as it was. So a retarget does re-embed
+  and replace every chunk it writes, but the destination holds exactly this run's
+  chunks only if nothing else had written to it.
   One case is still open: changing only the vector DB while the collection name
   stays the same — a direct `embed` at Chroma and then at pgvector on unchanged
   bytes — is reported `up to date` by the no-work fast path, which returns before
