@@ -21,7 +21,7 @@ Participation in this project is governed by the [Code of Conduct](CODE_OF_CONDU
 
 Requirements:
 
-- **Node.js ≥ 20**
+- **Node.js ≥ 22**
 - **Bun ≥ 1.0** (used for dev scripts and tests; the published artifact is plain Node-runnable ESM)
 
 ```bash
@@ -100,10 +100,12 @@ Keep the subject line under ~72 chars. Use the body for the *why* if it isn't ob
 
 (Maintainer notes.)
 
-1. Bump `package.json#version` and the `VERSION` constant in `src/index.ts`. Keep them in sync.
-2. `bun run typecheck && bun run test && bun run build`
-3. Tag: `git tag v<version> && git push --tags`
-4. `npm publish` — `prepublishOnly` re-runs the three checks above.
+1. Write the release's entries in `CHANGELOG.md` under the new version heading, grouped as Added / Changed / Fixed / Breaking.
+2. Bump `package.json#version` and the `VERSION` constant in `src/index.ts`. Keep them in sync.
+3. `bun run typecheck && bun run test && bun run build`
+4. Rehearse the artifact: `npm pack`, install the tarball into an empty project, and run `auto-embed --version` plus a real `embed --local`.
+5. Tag: `git tag v<version> && git push --tags`
+6. `npm publish` — `prepublishOnly` re-runs the three checks above.
 
 ## License
 

@@ -12,7 +12,7 @@ import {
   shouldStartInteractive,
 } from "./interactive/app.js";
 
-const VERSION = "1.2.5";
+const VERSION = "2.0.0";
 
 function buildProgram(): Command {
   const program = new Command();

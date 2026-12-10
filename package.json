@@ -1,6 +1,6 @@
 {
   "name": "@seifkhaled/auto-embed",
-  "version": "1.2.5",
+  "version": "2.0.0",
   "description": "Zero-config CLI that ingests files into vector databases for RAG projects. Parse, chunk, embed, upsert — one command.",
   "type": "module",
   "bin": {
@@ -24,7 +24,7 @@
     "LICENSE"
   ],
   "engines": {
-    "node": ">=20"
+    "node": ">=22"
   },
   "scripts": {
     "build": "tsup",
