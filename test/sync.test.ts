@@ -773,6 +773,58 @@ describe("runSync", () => {
     expect(JSON.parse(await fsp.readFile(lockPath, "utf8")).target).toBe("ffffffffffffffff");
   });
 
+  it("keeps a named destination's lockfile when this run cannot name its own", async () => {
+    await writeSource("a.md", "# A\n\nalpha body text.\n");
+    await runSync(syncInput(["a.md"]));
+
+    // A manifest entry with no ids: pruning it resolves no database, so this run
+    // never learns its own destination. The lockfile still names another one.
+    const manifestPath = manifestPathFor(COLLECTION, "chroma", tmp);
+    const manifest = JSON.parse(await fsp.readFile(manifestPath, "utf8"));
+    manifest.sources = manifest.sources.map((source: { chunkIds: string[] }) => ({
+      ...source,
+      chunkIds: [],
+    }));
+    await fsp.writeFile(manifestPath, JSON.stringify(manifest, null, 2));
+    const lockPath = lockfilePathFor(path.join(tmp, "a.md"), tmp);
+    const lock = JSON.parse(await fsp.readFile(lockPath, "utf8"));
+    lock.target = "ffffffffffffffff";
+    await fsp.writeFile(lockPath, JSON.stringify(lock, null, 2));
+
+    await fsp.rm(path.join(tmp, "a.md"));
+    // resolveVectorDb returning nothing makes the run's own fingerprint unknown.
+    fake.db = null;
+    const report = await runSync(syncInput([], { prune: true, scopes: [tmp] }));
+
+    expect(report.pruned).toEqual([{ sourcePath: "a.md", vectors: 0 }]);
+    // Nothing proves the lockfile is this destination's, so it is left alone.
+    expect(JSON.parse(await fsp.readFile(lockPath, "utf8")).target).toBe("ffffffffffffffff");
+  });
+
+  it("refuses an unreadable lockfile before deleting the rows it describes", async () => {
+    await writeSource("a.md", "# A\n\nalpha body text.\n");
+    const first = installFakes();
+    await runSync(syncInput(["a.md"]));
+    const aIds = await lockIds("a.md");
+
+    // A lockfile from a newer build: this one must refuse rather than rewrite
+    // it. The refusal has to come before the delete, or the run dies with the
+    // collection reconciled and the manifest still claiming those rows.
+    const lockPath = lockfilePathFor(path.join(tmp, "a.md"), tmp);
+    const lock = JSON.parse(await fsp.readFile(lockPath, "utf8"));
+    await fsp.writeFile(lockPath, JSON.stringify({ ...lock, version: 3 }, null, 2));
+
+    await fsp.rm(path.join(tmp, "a.md"));
+    const { db } = installFakes(1536, first.db.rows, first.db.sourcePaths);
+    const error = await runSync(syncInput([], { prune: true, scopes: [tmp] })).catch((err) => err);
+
+    expect(isAutoEmbedError(error)).toBe(true);
+    expect(error.exitCode).toBe(5);
+    expect(error.message).toMatch(/schema version 3/);
+    expect(db.deleteByIds).not.toHaveBeenCalled();
+    for (const id of aIds) expect(db.rows.has(id)).toBe(true);
+  });
+
   it("keeps another destination's lockfile when a manifest prune deletes its rows", async () => {
     await writeSource("a.md", "# A\n\nalpha body text.\n");
     await writeSource("b.md", "# B\n\nbeta body text.\n");

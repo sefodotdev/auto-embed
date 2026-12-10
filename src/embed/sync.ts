@@ -277,6 +277,18 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
         vectors: candidate.ids.length,
       }));
     } else {
+      // Every lockfile is read before the first row goes. A lockfile this build
+      // cannot parse or understand must refuse *here*, not after the delete: a
+      // refusal that lands afterwards leaves the collection reconciled and the
+      // manifest still claiming those rows, which the next writer trusts.
+      const dropLocks = new Map<string, boolean>();
+      for (const candidate of candidates) {
+        const lock = await readLockfile(candidate.source.sourcePath, baseDir);
+        dropLocks.set(
+          candidate.source.sourcePath,
+          lock !== null && lockBelongsTo(lock, input, runTarget),
+        );
+      }
       const pruned = new Set<string>();
       let db: VectorDB | null = null;
       try {
@@ -301,8 +313,7 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
           // re-embed instead of trusting state whose rows were just deleted. A
           // lockfile for another destination is that destination's record — and
           // possibly its only record of an interrupted refresh — so it stays.
-          const prunedLock = await readLockfile(candidate.source.sourcePath, baseDir);
-          if (prunedLock && lockBelongsTo(prunedLock, input, runTarget)) {
+          if (dropLocks.get(candidate.source.sourcePath)) {
             await fsp.rm(lockfilePathFor(candidate.source.sourcePath, baseDir), { force: true });
           }
           await persist(
@@ -390,7 +401,7 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
           // Deleting it would cost the other destination its refresh intent, so
           // it stays and the run says so.
           log.warn(
-            `${group.sourcePath}: rows were deleted here, but its lockfile names another destination (${lock.target}); leaving it in place. Delete it with --force if this is the same server under another name.`,
+            `${group.sourcePath}: rows were deleted here, but its lockfile names another destination (${lock.target}); leaving it in place. If that is this server under another name, re-ingest the source with --force — that re-embeds it here and rewrites the lockfile for this destination. Otherwise delete ${lockfilePathFor(group.sourcePath, baseDir)} once you have confirmed what it points at.`,
           );
           continue;
         }
@@ -558,7 +569,15 @@ function lockBelongsTo(
   target: string | undefined,
 ): boolean {
   if (lock.vectorDb !== input.resolved.db || lock.collection !== input.collection) return false;
-  return lock.target === undefined || target === undefined || lock.target === target;
+  // A lockfile with no fingerprint came from schema version 1 and names no
+  // destination at all, so a prune keeps the pre-fingerprint behaviour: it is
+  // this run's to drop.
+  if (lock.target === undefined) return true;
+  // A named destination only matches one this run can name. When the run cannot
+  // fingerprint its own destination — no credentials for the adapter — nothing
+  // proves the lockfile is its, and deleting it would destroy a refresh intent
+  // this run never touched.
+  return target !== undefined && lock.target === target;
 }
 
 /**
