@@ -417,7 +417,8 @@ async function previewSource(args: {
       status: prior ? "updated" : "added",
       chunkCount: ids.length,
       embeddedCount: ids.length,
-      vectorsDeleted: 0,
+      // A forced run still deletes the chunks the new text no longer produces.
+      vectorsDeleted: staleVectorIds(prior, ids, known).length,
       tokensReused: 0,
     };
   }

@@ -329,6 +329,18 @@ describe("runSync", () => {
     expect(report.vectorsDeleted).toBe(v1Ids.length);
   });
 
+  it("counts stale vectors in a forced dry run", async () => {
+    await writeSource("a.md", "# A\n\nalpha body text before the rewrite.\n");
+    await runSync(syncInput(["a.md"]));
+    const before = await lockIds("a.md");
+    await writeSource("a.md", "# A\n\nrewritten body text, nothing shared with before.\n");
+
+    const report = await runSync(syncInput(["a.md"], { force: true, dryRun: true }));
+
+    expect(report.sources[0]!.status).toBe("updated");
+    expect(report.vectorsWouldDelete).toBe(before.length);
+  });
+
   it("honours --force in a dry run", async () => {
     await writeSource("a.md", "# A\n\nalpha body text.\n");
     await runSync(syncInput(["a.md"]));
