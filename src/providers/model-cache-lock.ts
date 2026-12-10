@@ -215,8 +215,18 @@ async function removeOwnLease(
   epoch: number,
   holder: LockHolder,
 ): Promise<void> {
-  const current = await readLease(leasePath(dir, prefix, epoch), epoch).catch(() => undefined);
-  if (current && current.holder && current.holder.token !== holder.token) return;
+  let current: Lease | undefined;
+  try {
+    current = await readLease(leasePath(dir, prefix, epoch), epoch);
+  } catch {
+    // An inconclusive read cannot prove the file is ours, so leave it: it is
+    // non-live after HANDSHAKE_MS, which bounds the wait.
+    return;
+  }
+  // Empty or torn content cannot prove ownership either. Our own write is the
+  // only way this file is empty, but a rival can prune and re-claim the number
+  // between our open and this check, so an empty path is not proof.
+  if (!current || !current.holder || current.holder.token !== holder.token) return;
   await fsp.rm(leasePath(dir, prefix, epoch), { force: true }).catch(() => {});
 }
 
@@ -348,14 +358,16 @@ export async function acquireModelCacheLock(
           (lease) => lease.epoch !== epoch && leaseIsLive(lease, staleMs, Date.now()),
         );
       } catch (err) {
-        await fsp.rm(leasePath(lockDir, prefix, epoch), { force: true }).catch(() => {});
+        // The directory listing failed, but our own file may still be readable,
+        // and it carries our pid: delete it only if the token proves it is ours.
+        await removeOwnLease(lockDir, prefix, epoch, holder);
         const code = (err as NodeJS.ErrnoException).code ?? "";
         if (!UNWRITABLE_CACHE_CODES.has(code)) throw err;
         log.debug(`model cache ${cacheDir} is not readable (${code}); continuing without the lock`);
         return NO_LOCK;
       }
       if (others.length > 0) {
-        await fsp.rm(leasePath(lockDir, prefix, epoch), { force: true }).catch(() => {});
+        await removeOwnLease(lockDir, prefix, epoch, holder);
         await sleep(pollMs);
         continue;
       }

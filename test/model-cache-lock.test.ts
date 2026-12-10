@@ -399,6 +399,59 @@ describe("model cache lock", () => {
     await lock.release();
   });
 
+  it("does not unlink a rival's lease when its own claim failed", async () => {
+    // Our write fails, leaving an empty epoch 2; a rival then prunes it and
+    // writes its own valid lease at the same number. Our rollback must not
+    // delete that file: it can only prove ownership of its own token.
+    await writeLease(1, { pid: DEAD_PID, host: os.hostname(), token: "dead" });
+    const epoch2 = path.join(paths().lockDir, `${paths().leasePrefix}2`);
+    const rivalBody = JSON.stringify({ pid: process.pid, host: os.hostname(), startedAt: "r", token: "RIVAL" });
+
+    const realOpen = fsp.open;
+    const realReadFile = fsp.readFile;
+    let injectedOpen = false;
+    let injectedRead = false;
+    const openSpy = vi.spyOn(fsp, "open").mockImplementation(async (...args: any[]) => {
+      const handle = await (realOpen as any)(...args);
+      if (!injectedOpen && args[1] === "wx" && String(args[0]).endsWith(`${paths().leasePrefix}2`)) {
+        injectedOpen = true;
+        return {
+          writeFile: async () => {
+            throw Object.assign(new Error("EIO"), { code: "EIO" });
+          },
+          close: async () => {
+            await handle.close().catch(() => {});
+          },
+        };
+      }
+      return handle;
+    });
+    const readSpy = vi.spyOn(fsp, "readFile").mockImplementation(async (...args: any[]) => {
+      if (!injectedRead && String(args[0]) === epoch2) {
+        injectedRead = true;
+        await (realReadFile as any)(args[0], args[1]).catch(() => {});
+        // The rival takes the number while our rollback is deciding.
+        await fsp.rm(epoch2, { force: true });
+        await fsp.writeFile(epoch2, rivalBody);
+        return "";
+      }
+      return (realReadFile as any)(...args);
+    });
+
+    try {
+      await expect(
+        acquireModelCacheLock(cacheDir, KEY, { pollMs: 5, waitMs: 120 }),
+      ).rejects.toMatchObject({ code: "EIO" });
+    } finally {
+      openSpy.mockRestore();
+      readSpy.mockRestore();
+    }
+
+    const raw = await fsp.readFile(epoch2, "utf8").catch(() => null);
+    expect(raw).not.toBeNull();
+    expect(JSON.parse(raw!).token).toBe("RIVAL");
+  });
+
   it("does not strand the lease it just claimed when the re-read fails", async () => {
     // The claim creates <lease.N> carrying our own pid, which stays live for as
     // long as this process runs. If the post-claim re-read throws without
