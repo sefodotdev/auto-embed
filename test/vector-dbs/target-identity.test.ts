@@ -9,6 +9,15 @@ import type { VectorDB } from "../../src/vector-dbs/types.js";
 const chroma = (url: string) => createChromaAdapter({ url, autoSpawn: false });
 
 describe("targetIdentity", () => {
+  it("folds the spellings of one loopback address into one destination", () => {
+    const local = chroma("http://localhost:8000").targetIdentity?.();
+    expect(chroma("http://127.0.0.1:8000").targetIdentity?.()).toBe(local);
+    expect(chroma("http://[::1]:8000").targetIdentity?.()).toBe(local);
+    expect(chroma("http://LocalHost:8000").targetIdentity?.()).toBe(local);
+    // A different host is still a different destination.
+    expect(chroma("http://chroma.internal:8000").targetIdentity?.()).not.toBe(local);
+  });
+
   it("separates two remote servers of the same adapter", () => {
     expect(chroma("http://chroma-a:8000").targetIdentity?.()).not.toBe(
       chroma("http://chroma-b:8000").targetIdentity?.(),

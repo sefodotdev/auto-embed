@@ -344,6 +344,7 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
         env: input.env ?? process.env,
         local: input.local,
       });
+      const orphanTarget = targetFingerprint(db);
       try {
         if (orphans.ids.length > 0) await db.deleteByIds(input.collection, orphans.ids);
         if (orphans.nativeIds.length > 0) {
@@ -365,11 +366,19 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
       // later re-add re-embed, exactly as a pruned source does. Only a lockfile
       // whose whole chunk set went is dropped: a source still present can have
       // a stray unclaimed row without losing its resumable state.
+      //
+      // A lockfile is keyed by source, not by destination, so it is only this
+      // run's to drop when it describes this collection on this server: the same
+      // source synced elsewhere can hold the same chunk IDs, and its lockfile —
+      // including any refresh intent it carries — must survive a prune that
+      // never touched its rows.
       const orphanIds = new Set(orphans.ids);
       for (const group of orphans.groups) {
         if (group.sourcePath === null) continue;
         const lock = await readLockfile(path.resolve(baseDir, group.sourcePath), baseDir);
         if (!lock || lock.chunks.length === 0) continue;
+        if (lock.vectorDb !== input.resolved.db || lock.collection !== input.collection) continue;
+        if (lock.target !== undefined && lock.target !== orphanTarget) continue;
         if (!lock.chunks.every((chunk) => orphanIds.has(chunk.id))) continue;
         await fsp.rm(lockfilePathFor(group.sourcePath, baseDir), { force: true });
       }

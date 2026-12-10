@@ -1,5 +1,6 @@
 import { AutoEmbedError, ExitCode } from "../errors.js";
 import { Embedded } from "../embed/engine.js";
+import { canonicalHost } from "./identity.js";
 import { CollectionInfo, StoredRow, VectorDB } from "./types.js";
 
 interface PgArgs {
@@ -71,7 +72,7 @@ class PgvectorAdapter implements VectorDB {
         if (params.has(key)) params.set(key, "***");
       }
       const query = params.toString();
-      return `postgres://${u.hostname}:${port}${u.pathname}${query ? `?${query}` : ""}`;
+      return `postgres://${canonicalHost(u.hostname)}:${port}${u.pathname}${query ? `?${query}` : ""}`;
     } catch {
       // A `host=… dbname=…` DSN has no URL form: keep the addressing half and
       // drop anything that looks like a password.

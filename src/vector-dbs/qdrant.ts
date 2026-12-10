@@ -1,5 +1,6 @@
 import { AutoEmbedError, ExitCode } from "../errors.js";
 import { Embedded } from "../embed/engine.js";
+import { canonicalHost } from "./identity.js";
 import { CollectionInfo, StoredRow, VectorDB } from "./types.js";
 
 interface QdrantArgs {
@@ -87,7 +88,7 @@ class QdrantAdapter implements VectorDB {
   targetIdentity(): string {
     try {
       const u = new URL(this.args.url);
-      return `${u.protocol}//${u.hostname}:${u.port || "6333"}`;
+      return `${u.protocol}//${canonicalHost(u.hostname)}:${u.port || "6333"}`;
     } catch {
       return this.args.url;
     }

@@ -745,6 +745,34 @@ describe("runSync", () => {
     ]);
   });
 
+  it("keeps another destination's lockfile when pruning orphans", async () => {
+    await writeSource("a.md", "# A\n\nalpha body text.\n");
+    await writeSource("b.md", "# B\n\nbeta body text.\n");
+    const first = installFakes();
+    await runSync(syncInput(["a.md", "b.md"]));
+
+    // Only b.md is recorded now, so a.md's rows are orphans on this endpoint.
+    await fsp.rm(manifestPathFor(COLLECTION, "chroma", tmp), { force: true });
+    const { db } = installFakes(1536, first.db.rows, first.db.sourcePaths);
+    await runSync(syncInput(["b.md"]));
+
+    // a.md also lives on another server: its lockfile names this collection and
+    // the same ids, but a destination this prune never touched.
+    const lockPath = lockfilePathFor(path.join(tmp, "a.md"), tmp);
+    const lock = JSON.parse(await fsp.readFile(lockPath, "utf8"));
+    lock.target = "ffffffffffffffff";
+    await fsp.writeFile(lockPath, JSON.stringify(lock, null, 2));
+
+    const prune = installFakes(1536, db.rows, db.sourcePaths);
+    const report = await runSync(syncInput(["b.md"], { pruneOrphans: true }));
+
+    // The rows were pruned here, but the lockfile belongs to the other server —
+    // and it is the only record of the refresh intent a crashed run left there.
+    expect(report.orphans.map((o) => o.sourcePath)).toEqual(["a.md"]);
+    expect(prune.db.deleteByIds).toHaveBeenCalled();
+    expect(JSON.parse(await fsp.readFile(lockPath, "utf8")).target).toBe("ffffffffffffffff");
+  });
+
   it("deletes rows no manifest entry claims when --prune-orphans is set", async () => {
     await writeSource("a.md", "# A\n\nalpha body text.\n");
     await writeSource("lost.md", "# Lost\n\nthe manifest that recorded me was deleted.\n");

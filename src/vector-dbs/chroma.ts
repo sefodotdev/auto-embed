@@ -6,6 +6,7 @@ import url from "node:url";
 import { AutoEmbedError, ExitCode } from "../errors.js";
 import { Embedded } from "../embed/engine.js";
 import { log } from "../log.js";
+import { canonicalHost } from "./identity.js";
 import { CollectionInfo, StoredRow, VectorDB } from "./types.js";
 
 /** Rows fetched per page when enumerating a collection for orphan pruning. */
@@ -155,7 +156,7 @@ class ChromaAdapter implements VectorDB {
     // running daemon is reused for its endpoint regardless of the path it was
     // started with. Claiming the path as the identity would finger a
     // destination this adapter does not actually write to.
-    this.identity = `${this.target.ssl ? "https" : "http"}://${this.target.host}:${this.target.port}`;
+    this.identity = `${this.target.ssl ? "https" : "http"}://${canonicalHost(this.target.host)}:${this.target.port}`;
   }
 
   targetIdentity(): string {
