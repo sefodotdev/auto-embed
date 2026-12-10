@@ -2,6 +2,12 @@ import os from "node:os";
 import path from "node:path";
 import { AutoEmbedError, ExitCode } from "../errors.js";
 import { MODEL_DIMENSIONS } from "../config/schema.js";
+import { log } from "../log.js";
+import {
+  acquireModelCacheLock,
+  isModelCacheReady,
+  recordModelCacheReady,
+} from "./model-cache-lock.js";
 import { EmbedResult, EmbeddingProvider } from "./types.js";
 
 interface FlagEmbeddingInstance {
@@ -97,6 +103,39 @@ export function localModelError(modelName: string, err: unknown): AutoEmbedError
   );
 }
 
+/**
+ * Initialise one model without letting two processes download it at once.
+ *
+ * The shared cache is one directory per user, so a first-use run from a second
+ * project can download the same weights into the same place at the same time.
+ * fastembed writes a fixed `<file>.part` and renames it, so the loser of that
+ * race dies on ENOENT with a message that means nothing to a user. A writer
+ * lock beside the model directory serialises the download; a process whose
+ * cache is already complete skips the lock and touches no network.
+ */
+async function initializeModel(
+  mod: FastembedModule,
+  modelName: string,
+  fastembedKey: string,
+  enumValue: string,
+): Promise<FlagEmbeddingInstance> {
+  const cacheDir = resolveModelCacheDir();
+  const init = () => mod.FlagEmbedding.init({ model: enumValue, maxLength: 512, cacheDir });
+
+  if (await isModelCacheReady(cacheDir, fastembedKey)) return init();
+
+  const lock = await acquireModelCacheLock(cacheDir, fastembedKey, {
+    onWait: () => log.debug(`waiting for another process to finish downloading ${modelName}`),
+  });
+  try {
+    const model = await init();
+    await recordModelCacheReady(cacheDir, fastembedKey, modelName);
+    return model;
+  } finally {
+    await lock.release();
+  }
+}
+
 async function getModel(modelName: string): Promise<FlagEmbeddingInstance> {
   const fastembedKey = fastembedKeyFor(modelName);
   const existing = cache.get(fastembedKey);
@@ -115,11 +154,7 @@ async function getModel(modelName: string): Promise<FlagEmbeddingInstance> {
     }
     const enumValue = resolveEmbeddingModel(modelName, mod.EmbeddingModel);
     try {
-      return await mod.FlagEmbedding.init({
-        model: enumValue,
-        maxLength: 512,
-        cacheDir: resolveModelCacheDir(),
-      });
+      return await initializeModel(mod, modelName, fastembedKey, enumValue);
     } catch (err) {
       throw localModelError(modelName, err);
     }

@@ -1,6 +1,12 @@
+import fsp from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AutoEmbedError, ExitCode } from "../src/errors.js";
+import {
+  modelCacheBookkeepingPaths,
+  recordModelCacheReady,
+} from "../src/providers/model-cache-lock.js";
 
 const { init } = vi.hoisted(() => ({ init: vi.fn() }));
 
@@ -24,12 +30,32 @@ import {
   resolveModelCacheDir,
 } from "../src/providers/fastembed.js";
 
-beforeEach(() => {
+let tempCache: string;
+let originalCacheDir: string | undefined;
+
+beforeEach(async () => {
   init.mockReset();
+  originalCacheDir = process.env.AUTO_EMBED_CACHE_DIR;
+  // Every test gets its own empty cache so none of them touch the real one.
+  tempCache = await fsp.mkdtemp(path.join(os.tmpdir(), "auto-embed-fastembed-"));
+  process.env.AUTO_EMBED_CACHE_DIR = tempCache;
+});
+
+afterEach(async () => {
+  if (originalCacheDir === undefined) delete process.env.AUTO_EMBED_CACHE_DIR;
+  else process.env.AUTO_EMBED_CACHE_DIR = originalCacheDir;
+  await fsp.rm(tempCache, { recursive: true, force: true });
 });
 
 async function* singleBatch(): AsyncGenerator<number[][]> {
   yield [[0.1, 0.2, 0.3]];
+}
+
+/** Lease files currently held for one model inside a cache directory. */
+async function heldLeases(cacheDir: string, fastembedKey: string): Promise<string[]> {
+  const { lockDir, leasePrefix } = modelCacheBookkeepingPaths(cacheDir, fastembedKey);
+  const names = await fsp.readdir(lockDir).catch(() => [] as string[]);
+  return names.filter((name) => name.startsWith(leasePrefix) && /\.lease\.\d+$/.test(name));
 }
 
 describe("fastembed local provider", () => {
@@ -109,6 +135,57 @@ describe("fastembed local provider", () => {
       fastembedProvider.embed(["second"], { model: "BAAI/bge-small-en" }),
     ).resolves.toBeDefined();
     expect(init).toHaveBeenCalledTimes(2);
+  });
+
+  it("downloads under the cache lock and releases it before returning", async () => {
+    const cacheDir = tempCache;
+    let leasesDuringInit: string[] = [];
+
+    init.mockImplementation(async () => {
+      leasesDuringInit = await heldLeases(cacheDir, "fast-bge-base-en");
+      await fsp.mkdir(path.join(cacheDir, "Qdrant_fast-bge-base-en"), { recursive: true });
+      await fsp.writeFile(path.join(cacheDir, "Qdrant_fast-bge-base-en", "model_optimized.onnx"), "weights");
+      return { embed: () => singleBatch() };
+    });
+
+    await expect(fastembedProvider.embed(["hello"], { model: "BAAI/bge-base-en" })).resolves.toBeDefined();
+
+    expect(leasesDuringInit).toHaveLength(1);
+    expect(await heldLeases(cacheDir, "fast-bge-base-en")).toEqual([]);
+  });
+
+  it("releases the cache lock when the download fails, so the next run is not blocked", async () => {
+    const cacheDir = tempCache;
+
+    init.mockRejectedValueOnce(new Error("network down"));
+    await expect(
+      fastembedProvider.embed(["hello"], { model: "BAAI/bge-base-en-v1.5" }),
+    ).rejects.toThrow(AutoEmbedError);
+    expect(await heldLeases(cacheDir, "fast-bge-base-en-v1.5")).toEqual([]);
+
+    init.mockResolvedValue({ embed: () => singleBatch() });
+    await expect(
+      fastembedProvider.embed(["hello"], { model: "BAAI/bge-base-en-v1.5" }),
+    ).resolves.toBeDefined();
+  });
+
+  it("initialises without the lock once the cache is recorded complete", async () => {
+    const cacheDir = tempCache;
+    const modelDir = path.join(cacheDir, "Qdrant_multilingual-e5-large-onnx");
+    await fsp.mkdir(modelDir, { recursive: true });
+    await fsp.writeFile(path.join(modelDir, "model.onnx"), "weights");
+    await recordModelCacheReady(cacheDir, "fast-multilingual-e5-large", "intfloat/multilingual-e5-large");
+
+    let leasesDuringInit: string[] = ["unset"];
+    init.mockImplementation(async () => {
+      leasesDuringInit = await heldLeases(cacheDir, "fast-multilingual-e5-large");
+      return { embed: () => singleBatch() };
+    });
+
+    await expect(
+      fastembedProvider.embed(["hello"], { model: "intfloat/multilingual-e5-large" }),
+    ).resolves.toBeDefined();
+    expect(leasesDuringInit).toEqual([]);
   });
 
   it("registers dimensions for every local model the provider documents", () => {
