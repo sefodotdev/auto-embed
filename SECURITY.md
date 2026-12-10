@@ -7,7 +7,7 @@ release receives security fixes.
 
 | Version line | Supported |
 |---|---|
-| the newest `2.x` minor | Yes, from the release that makes `2.x` installable from npm |
+| the newest `2.x` minor | Yes, from the `2.x` release that carries the `latest` dist-tag |
 | `1.2.x` | Yes, until a `2.x` release carries the `latest` dist-tag |
 | `< 1.2` | No |
 
@@ -18,16 +18,24 @@ event `1.2.x` stays supported; from the moment a `2.x` release holds `latest`,
 means an earlier `2.x` minor stops receiving fixes as soon as a later one becomes
 the newest.
 
+A `2.x` artifact obtained any other way — pinned to an exact version, or published
+under a pre-release or staging tag that has not been promoted to `latest` — sits
+under that same rule rather than outside it: it is covered only while it is the
+newest `2.x` carrying `latest`, and installing it early is not a support promise.
+
 Read from the registry if you are unsure which line you are on:
 
 ```bash
-npm view @seifkhaled/auto-embed dist-tags   # what `latest` points at
-auto-embed --version                       # what you actually have installed
+npm view @seifkhaled/auto-embed dist-tags  # what `latest` points at
+auto-embed --version                      # what you have installed on PATH
+npx @seifkhaled/auto-embed --version      # what npx would run
 ```
 
 An install that is engine-constrained can resolve to an older version than
-`latest` (this package needs Node 22 or newer from 2.0.0 on), so check the second
-command rather than assuming a bare `npm i` gave you the newest release.
+`latest` (this package needs Node 22 or newer from 2.0.0 on), so check the running
+command rather than assuming a bare `npm i` gave you the newest release — and use
+the `npx` form if that is how you invoke the CLI, since an older global copy on
+your `PATH` would otherwise report its own version.
 
 During the interim, both lines are supported and each is patched on its own
 release. A report against `1.2.5` — the version npm currently serves — is fixed
