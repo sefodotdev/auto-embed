@@ -32,6 +32,7 @@ function spec(): JobSpec {
     dimensions: 4,
     collection: "docs",
     vectorDb: "chroma",
+    chunkerVersion: "7",
     targetChunkIds: ids,
     removedChunkIds: ["ffffffffffffffff"],
   };
@@ -66,6 +67,20 @@ describe("durable job state", () => {
     await expect(
       checkpointJob(initial, ["eeeeeeeeeeeeeeee"], { baseDir: tmp }),
     ).rejects.toThrow(/not part of job/i);
+  });
+
+  it("never adopts a job started by another chunker version", async () => {
+    const atSeven = spec();
+    const started = await loadOrCreateJob(atSeven, { baseDir: tmp });
+    await checkpointJob(started, [ids[0]!], { baseDir: tmp });
+
+    const atEight = { ...spec(), chunkerVersion: "8" };
+    expect(jobManifestPathFor(atEight, tmp)).not.toBe(jobManifestPathFor(atSeven, tmp));
+    const fresh = await loadOrCreateJob(atEight, { baseDir: tmp });
+    expect(fresh.completedChunkIds).toEqual([]);
+    // The old version's checkpoint is untouched, not deleted by the new run.
+    const stillSeven = await loadOrCreateJob(atSeven, { baseDir: tmp });
+    expect(stillSeven.completedChunkIds).toEqual([ids[0]]);
   });
 
   it("resets prior progress for --force and removes state after completion", async () => {

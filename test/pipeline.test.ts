@@ -2,9 +2,12 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { hashFile, legacyLockfilePathFor, readLegacyLockfile, readLockfile } from "../src/lockfile.js";
+import { hashFile, legacyLockfilePathFor, readLegacyLockfile, readLockfile, writeLockfile } from "../src/lockfile.js";
+import type { Lockfile } from "../src/lockfile.js";
+import { readFile } from "node:fs/promises";
 import { heuristicPlan } from "../src/plan/heuristic.js";
 import { hashPlan } from "../src/plan/schema.js";
+import type { Embedded } from "../src/embed/engine.js";
 
 let tmp: string;
 let cwd: string;
@@ -35,22 +38,39 @@ interface FakeDB {
   close: ReturnType<typeof vi.fn>;
   upserts: { collection: string; rows: { id: string }[] }[];
   metadataUpdates: { collection: string; rows: { id: string; meta: Record<string, unknown> }[] }[];
+  /** What the collection actually holds, keyed by chunk id. */
+  stored: Map<string, Record<string, unknown>>;
+  /** Ordered log of the mutating calls, so ordering can be asserted. */
+  writes: { op: "upsert" | "update" | "delete"; ids: string[] }[];
 }
 
-function makeFakeDb(opts: { canUpdateMetadata?: boolean } = {}): FakeDB {
+function makeFakeDb(opts: { canUpdateMetadata?: boolean; stored?: Map<string, Record<string, unknown>> } = {}): FakeDB {
   const upserts: { collection: string; rows: { id: string }[] }[] = [];
   const metadataUpdates: FakeDB["metadataUpdates"] = [];
+  const stored = opts.stored ?? new Map<string, Record<string, unknown>>();
+  const writes: FakeDB["writes"] = [];
   const db: FakeDB = {
     name: "fake-db",
     ensureCollection: vi.fn().mockResolvedValue(undefined),
     describeCollection: vi.fn().mockResolvedValue(null),
-    upsert: vi.fn().mockImplementation(async (collection: string, rows: { id: string }[]) => {
+    // Merging semantics, like Chroma's upsert: a stored row keeps the keys a
+    // previous payload had unless it is deleted first.
+    upsert: vi.fn().mockImplementation(async (collection: string, rows: Embedded[]) => {
       upserts.push({ collection, rows: rows.map((r) => ({ id: r.id })) });
+      writes.push({ op: "upsert", ids: rows.map((r) => r.id) });
+      for (const row of rows) {
+        stored.set(row.id, { ...(stored.get(row.id) ?? {}), ...row.meta });
+      }
     }),
-    deleteByIds: vi.fn().mockResolvedValue(undefined),
+    deleteByIds: vi.fn().mockImplementation(async (_collection: string, ids: string[]) => {
+      writes.push({ op: "delete", ids });
+      for (const id of ids) stored.delete(id);
+    }),
     close: vi.fn().mockResolvedValue(undefined),
     upserts,
     metadataUpdates,
+    stored,
+    writes,
   };
   if (opts.canUpdateMetadata !== false) {
     db.updateMetadata = vi.fn().mockImplementation(
@@ -59,6 +79,11 @@ function makeFakeDb(opts: { canUpdateMetadata?: boolean } = {}): FakeDB {
         rows: { id: string; meta: Record<string, unknown> }[],
       ) => {
         metadataUpdates.push({ collection, rows });
+        writes.push({ op: "update", ids: rows.map((r) => r.id) });
+        // Chroma merges here too: the stored row is never replaced.
+        for (const row of rows) {
+          stored.set(row.id, { ...(stored.get(row.id) ?? {}), ...row.meta });
+        }
       },
     );
   }
@@ -67,9 +92,14 @@ function makeFakeDb(opts: { canUpdateMetadata?: boolean } = {}): FakeDB {
 
 async function setupPipelineWithFakes(
   dim = 4,
-  hooks: { writeLockfile?: () => Promise<string>; canUpdateMetadata?: boolean } = {},
+  hooks: {
+    writeLockfile?: () => Promise<string>;
+    canUpdateMetadata?: boolean;
+    /** Rows the collection already holds, so a second run sees the first one's data. */
+    stored?: Map<string, Record<string, unknown>>;
+  } = {},
 ) {
-  const db = makeFakeDb({ canUpdateMetadata: hooks.canUpdateMetadata });
+  const db = makeFakeDb({ canUpdateMetadata: hooks.canUpdateMetadata, stored: hooks.stored });
   const provider = {
     name: "openai", // must match resolved.provider so the integrity check passes
     defaultModel: "fake-model",
@@ -266,6 +296,49 @@ describe("runPipeline", () => {
     const refreshed = db.metadataUpdates.flatMap((u) => u.rows);
     expect(refreshed.length).toBeGreaterThan(0);
     expect(refreshed.every((row) => !embeddedTexts.some((t) => t.includes(row.id)))).toBe(true);
+  });
+
+  it("re-embeds only the inserted CSV row, not the rows below it", async () => {
+    const file = path.join(tmp, "people.csv");
+    await fsp.writeFile(file, "id,name\n1,Ada\n2,Alan\n");
+    {
+      const { runPipeline } = await setupPipelineWithFakes();
+      await runPipeline({
+        file,
+        config: {},
+        env: {},
+        resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+      });
+    }
+
+    await fsp.writeFile(file, "id,name\n0,Inserted\n1,Ada\n2,Alan\n");
+    vi.resetModules();
+    const { runPipeline, provider, db } = await setupPipelineWithFakes();
+    const r = await runPipeline({
+      file,
+      config: {},
+      env: {},
+      resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+    });
+
+    expect(r.kind).toBe("embedded");
+    if (r.kind !== "embedded") throw new Error("type guard");
+    expect(r.addedCount).toBe(1);
+    expect(r.removedCount).toBe(0);
+    expect(r.keptCount).toBe(2);
+    const embeddedTexts = provider.embed.mock.calls.flatMap((c) => c[0] as string[]);
+    expect(embeddedTexts).toHaveLength(1);
+    expect(embeddedTexts[0]).toContain("Inserted");
+    expect(db.deleteByIds).not.toHaveBeenCalled();
+    // Both retained rows moved down one, so both are refreshed in place with
+    // their new row numbers — and only those two rows.
+    const refreshed = db.metadataUpdates.flatMap((u) => u.rows);
+    expect(refreshed).toHaveLength(2);
+    const ada = refreshed.find((row) => (row.meta.columns as { name?: string }).name === "Ada");
+    const alan = refreshed.find((row) => (row.meta.columns as { name?: string }).name === "Alan");
+    expect(ada?.meta.row).toBe(2);
+    expect(alan?.meta.row).toBe(3);
+    expect(new Set(refreshed.map((row) => row.id)).size).toBe(2);
   });
 
   it("re-embeds nothing when sections are only reordered", async () => {
@@ -511,6 +584,404 @@ describe("runPipeline", () => {
       }
       expect(chunk.meta).toEqual(refreshed.find((row) => row.id === chunk.id)!.meta);
     }
+  });
+
+  it("drops a retired metadata key by deleting then re-upserting the chunk", async () => {
+    const file = path.join(tmp, "doc.md");
+    await fsp.writeFile(file, "# Guide\n\nKubernetes schedules containers in a cluster.\n");
+    const rows = new Map<string, Record<string, unknown>>();
+    {
+      const { runPipeline, db } = await setupPipelineWithFakes();
+      await runPipeline({
+        file,
+        config: {},
+        env: {},
+        resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+        overrides: { metadata: { owner: "ada" } },
+      });
+      const [id] = [...db.stored.keys()];
+      expect(db.stored.get(id!)!.owner).toBe("ada");
+      // Carry the row into the next run: the collection keeps its state between
+      // runs, and an empty fake would pass whether or not the delete happened.
+      for (const [rowId, meta] of db.stored) rows.set(rowId, { ...meta });
+    }
+
+    // Same text and chunker version, so the ID survives; `owner` disappears from
+    // the plan. The fake DB merges payload keys on upsert and update exactly like
+    // Chroma does, so only a delete followed by an upsert can remove the key.
+    vi.resetModules();
+    const { runPipeline, provider, db } = await setupPipelineWithFakes(4, { stored: rows });
+    expect([...db.stored.values()][0]).toHaveProperty("owner");
+    const r = await runPipeline({
+      file,
+      config: {},
+      env: {},
+      resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+    });
+
+    expect(r.kind).toBe("embedded");
+    if (r.kind !== "embedded") throw new Error("type guard");
+    expect(r.keptCount).toBe(1);
+    expect(provider.embed).toHaveBeenCalled();
+    expect(db.metadataUpdates).toHaveLength(0);
+
+    const [id] = [...db.stored.keys()];
+    expect(db.stored.size).toBe(1);
+    expect(db.stored.get(id!)).not.toHaveProperty("owner");
+    expect(db.stored.get(id!)!.sourcePath).toBe(file);
+
+    // The delete must precede the upsert that brings the row back.
+    const retireOps = db.writes.filter(
+      (w) => w.op !== "update" && w.ids.includes(id!),
+    );
+    expect(retireOps.map((w) => w.op)).toEqual(["delete", "upsert"]);
+  });
+
+  it("stops vouching for a deleted row when the replacement upsert fails", async () => {
+    const file = path.join(tmp, "doc.md");
+    await fsp.writeFile(file, "# Guide\n\nKubernetes schedules containers in a cluster.\n");
+    {
+      const { runPipeline } = await setupPipelineWithFakes();
+      await runPipeline({
+        file,
+        config: {},
+        env: {},
+        resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+        overrides: { metadata: { owner: "ada" } },
+      });
+    }
+
+    // The delete for the wholesale replacement succeeds, then the upsert fails:
+    // the row is gone but the previous lockfile still describes it.
+    vi.resetModules();
+    const { runPipeline, db } = await setupPipelineWithFakes();
+    db.upsert.mockRejectedValueOnce(new Error("db rejected the replacement"));
+    await expect(
+      runPipeline({
+        file,
+        config: {},
+        env: {},
+        resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+      }),
+    ).rejects.toThrow(/db rejected the replacement/);
+
+    const lock = await readLockfile(file);
+    // Whatever the lock claims must still be in the collection, and the row it
+    // no longer vouches for is recorded as still needing its replacement.
+    for (const chunk of lock?.chunks ?? []) {
+      expect(db.stored.has(chunk.id)).toBe(true);
+    }
+    expect(lock?.chunks ?? []).toHaveLength(0);
+    expect(lock?.pending ?? []).toHaveLength(1);
+  });
+
+  it("stops vouching for a row whose delete lands but never comes back", async () => {
+    const file = path.join(tmp, "doc.md");
+    await fsp.writeFile(file, "# Guide\n\nKubernetes schedules containers in a cluster.\n");
+    const rows = new Map<string, Record<string, unknown>>();
+    {
+      const { runPipeline, db } = await setupPipelineWithFakes();
+      await runPipeline({
+        file,
+        config: {},
+        env: {},
+        resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+        overrides: { metadata: { owner: "ada" } },
+      });
+      for (const [rowId, meta] of db.stored) rows.set(rowId, { ...meta });
+    }
+
+    // The delete reaches the server and is applied, then the call throws: a
+    // dropped connection after the write. The row is gone and the process never
+    // hears about it, so the lockfile must already have stopped listing it.
+    vi.resetModules();
+    const { runPipeline, db } = await setupPipelineWithFakes(4, { stored: rows });
+    db.deleteByIds.mockImplementationOnce(async (_collection: string, ids: string[]) => {
+      for (const id of ids) db.stored.delete(id);
+      throw new Error("connection reset after delete");
+    });
+    await expect(
+      runPipeline({
+        file,
+        config: {},
+        env: {},
+        resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+      }),
+    ).rejects.toThrow(/connection reset after delete/);
+
+    const lock = await readLockfile(file);
+    expect(db.stored.size).toBe(0);
+    expect(lock?.chunks ?? []).toHaveLength(0);
+    expect(lock?.pending ?? []).toHaveLength(1);
+  });
+
+  it("replaces a row a previous run retracted but never replaced", async () => {
+    const file = path.join(tmp, "doc.md");
+    await fsp.writeFile(file, "# Guide\n\nKubernetes schedules containers in a cluster.\n");
+    const rows = new Map<string, Record<string, unknown>>();
+    let lock: Lockfile | null = null;
+    {
+      const { runPipeline, db } = await setupPipelineWithFakes();
+      await runPipeline({
+        file,
+        config: {},
+        env: {},
+        resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+        overrides: { metadata: { owner: "ada" } },
+      });
+      for (const [rowId, meta] of db.stored) rows.set(rowId, { ...meta });
+      lock = await readLockfile(file);
+    }
+
+    // The state a run leaves when it retracts a row and then dies before the
+    // delete is committed: the lockfile no longer lists the chunk but the
+    // collection still holds the old payload, and `pending` records the intent.
+    const retracted = lock!.chunks.map((c) => c.id);
+    await writeLockfile({ ...lock!, chunks: [], pending: retracted });
+    expect([...rows.values()][0]).toHaveProperty("owner");
+
+    // The chunk now looks like an addition, so only `pending` can tell the run
+    // that a plain upsert would merge the stale owner key back into the row.
+    vi.resetModules();
+    const { runPipeline, db } = await setupPipelineWithFakes(4, { stored: rows });
+    const r = await runPipeline({
+      file,
+      config: {},
+      env: {},
+      resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+    });
+
+    expect(r.kind).toBe("embedded");
+    const [id] = [...db.stored.keys()];
+    expect(db.stored.get(id!)).not.toHaveProperty("owner");
+    expect(db.writes.filter((w) => w.ids.includes(id!)).map((w) => w.op)).toEqual([
+      "delete",
+      "upsert",
+    ]);
+    expect((await readLockfile(file))?.pending).toEqual([]);
+  });
+
+  it("keeps an orphaned pending ID when a later run retracts and then fails", async () => {
+    const file = path.join(tmp, "doc.md");
+    await fsp.writeFile(file, "# Guide\n\nKubernetes schedules containers in a cluster.\n");
+    let lock: Lockfile | null = null;
+    {
+      const { runPipeline } = await setupPipelineWithFakes();
+      await runPipeline({
+        file,
+        config: {},
+        env: {},
+        resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+        overrides: { metadata: { owner: "ada" } },
+      });
+      lock = await readLockfile(file);
+    }
+
+    // A run retracted the real chunk and died before replacing it; a later source
+    // edit dropped a second chunk whose row also still needs deleting. Both are
+    // outstanding, and the second is in neither the plan nor the lock's chunks.
+    const [real] = lock!.chunks.map((c) => c.id);
+    const orphan = "bbbbbbbbbbbbbbbb";
+    await writeLockfile({ ...lock!, chunks: [], pending: [real!, orphan] });
+
+    // This run still produces the real chunk, so it retracts it again and fails on
+    // the upsert: the write before its delete must keep the orphan pending, not
+    // replace the list with only what this plan retracts.
+    vi.resetModules();
+    const { runPipeline, db } = await setupPipelineWithFakes();
+    db.upsert.mockRejectedValueOnce(new Error("db rejected the replacement"));
+    await expect(
+      runPipeline({
+        file,
+        config: {},
+        env: {},
+        resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+      }),
+    ).rejects.toThrow(/db rejected the replacement/);
+
+    expect((await readLockfile(file))?.pending).toEqual(expect.arrayContaining([real, orphan]));
+  });
+
+  it("re-embeds into a new target instead of retiring from the old lockfile", async () => {
+    const file = path.join(tmp, "doc.md");
+    await fsp.writeFile(file, "# Guide\n\nKubernetes schedules containers in a cluster.\n");
+    let lock: Lockfile | null = null;
+    {
+      const { runPipeline } = await setupPipelineWithFakes();
+      await runPipeline({
+        file,
+        config: {},
+        env: {},
+        resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+        overrides: { collection: "first", metadata: { owner: "ada" } },
+      });
+      lock = await readLockfile(file);
+      expect(lock!.collection).toBe("first");
+    }
+
+    // The lock is keyed by source, so it still describes the "first" collection.
+    // Retiring from it here would delete the same chunk in "second" because a
+    // payload written elsewhere dropped `owner`; refreshing it in place would
+    // touch a row that does not exist in "second".
+    vi.resetModules();
+    const { runPipeline, db } = await setupPipelineWithFakes();
+    db.stored.set(lock!.chunks[0]!.id, { ...lock!.chunks[0]!.meta });
+    await runPipeline({
+      file,
+      config: {},
+      env: {},
+      resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+      overrides: { collection: "second" },
+    });
+
+    // Nothing in that lock vouches for rows in "second", so retirement is not
+    // derived from it; but whoever wrote the target's row is unknown, so every
+    // row is replaced rather than merged into.
+    const id = lock!.chunks[0]!.id;
+    expect(db.upserts.flatMap((u) => u.rows.map((r) => r.id))).toEqual([id]);
+    expect(db.writes.filter((w) => w.ids.includes(id)).map((w) => w.op)).toEqual(["delete", "upsert"]);
+    expect((await readLockfile(file))?.pending ?? []).toEqual([]);
+    expect((await readLockfile(file))?.collection).toBe("second");
+  });
+
+  it("clears a completed checkpoint for a row it deletes", async () => {
+    const file = path.join(tmp, "doc.md");
+    await fsp.writeFile(file, "# Guide\n\nKubernetes schedules containers in a cluster.\n");
+    let chunkId = "";
+    {
+      const { runPipeline } = await setupPipelineWithFakes();
+      await runPipeline({
+        file,
+        config: {},
+        env: {},
+        resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+        overrides: { metadata: { owner: "ada" } },
+      });
+      chunkId = (await readLockfile(file))!.chunks[0]!.id;
+    }
+
+    // Another job for this source recorded this chunk as written and then died
+    // before publishing its lockfile; the lockfile still lists it as replaced.
+    const jobsDir = path.join(tmp, ".auto-embed", "jobs");
+    await fsp.mkdir(jobsDir, { recursive: true });
+    const stale = {
+      version: 1 as const,
+      jobKey: "a".repeat(64),
+      sourcePath: file,
+      sourceHash: "b".repeat(64),
+      planHash: "c".repeat(64),
+      embeddingProvider: "openai",
+      embeddingModel: "fake-model",
+      dimensions: 4,
+      collection: "doc",
+      vectorDb: "fake-db",
+      chunkerVersion: "7",
+      targetChunkIds: [chunkId],
+      removedChunkIds: [],
+      completedChunkIds: [chunkId],
+      timestamp: new Date().toISOString(),
+    };
+    const stalePath = path.join(jobsDir, "stale.job.json");
+    await fsp.writeFile(stalePath, JSON.stringify(stale, null, 2));
+    // A file this cleanup cannot read belongs to no run it is responsible for: it
+    // must not fail the run after the rows are already deleted.
+    await fsp.writeFile(path.join(jobsDir, "unreadable.job.json"), "{ not json");
+
+    // The plan no longer produces the chunk, so this run deletes its row: the
+    // checkpoint that says it exists must not survive.
+    await fsp.writeFile(file, "# Guide\n");
+    await writeLockfile({ ...(await readLockfile(file))!, pending: [chunkId] });
+    vi.resetModules();
+    const { runPipeline } = await setupPipelineWithFakes();
+    await runPipeline({
+      file,
+      config: {},
+      env: {},
+      resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+    });
+
+    const kept = await fsp.readdir(jobsDir).then((entries) => entries.filter((e) => e.endsWith(".job.json")));
+    expect(kept).toContain("unreadable.job.json");
+    for (const entry of kept.filter((e) => e !== "unreadable.job.json")) {
+      const manifest = JSON.parse(await readFile(path.join(jobsDir, entry), "utf8"));
+      expect(manifest.completedChunkIds).not.toContain(chunkId);
+    }
+  });
+
+  it("re-embeds a row a retargeted delete removed, on a retry of an older plan", async () => {
+    const file = path.join(tmp, "doc.md");
+    await fsp.writeFile(
+      file,
+      "# Guide\n\n## Alpha\n\nKubernetes schedules containers in a cluster.\n\n## Beta\n\nPostgres indexes rows in a heap.\n",
+    );
+    const resolved = { provider: "openai" as const, model: "fake-model", apiKey: "k", db: "chroma" as const };
+    const first = "Kubernetes schedules containers in a cluster.";
+    const second = "Postgres indexes rows in a heap.";
+
+    // The source is locked into one collection.
+    {
+      const { runPipeline } = await setupPipelineWithFakes();
+      await runPipeline({ file, config: {}, env: {}, resolved, overrides: { collection: "first" } });
+    }
+
+    // Plan 1 targets another collection and checkpoints the first record, then
+    // fails on the second: its job manifest survives, still listing that record.
+    {
+      vi.resetModules();
+      const { runPipeline, db } = await setupPipelineWithFakes();
+      // The first record commits and is checkpointed; the second is rejected.
+      let call = 0;
+      db.upsert.mockImplementation(async (collection: string, rows: Embedded[]) => {
+        call += 1;
+        if (call > 1) throw new Error("db rejected beta");
+        for (const row of rows) db.stored.set(row.id, { ...row.meta });
+      });
+      await expect(
+        runPipeline({
+          file,
+          config: {},
+          env: {},
+          resolved,
+          overrides: { collection: "second", batchSize: 1, concurrency: 1 },
+        }),
+      ).rejects.toThrow(/db rejected beta/);
+    }
+
+    // Plan 2 targets the same collection with different metadata: it deletes that
+    // record before its upsert, and the upsert is rejected, so the row is gone.
+    {
+      vi.resetModules();
+      const { runPipeline, db } = await setupPipelineWithFakes();
+      const rows = new Map<string, Record<string, unknown>>();
+      for (const id of (await readLockfile(file))!.chunks.map((c) => c.id)) rows.set(id, {});
+      db.upsert.mockRejectedValueOnce(new Error("db rejected the replacement"));
+      await expect(
+        runPipeline({
+          file,
+          config: {},
+          env: {},
+          resolved,
+          overrides: { collection: "second", metadata: { tag: "x" }, batchSize: 1, concurrency: 1 },
+        }),
+      ).rejects.toThrow(/db rejected the replacement/);
+    }
+
+    // Plan 1 retries. Its checkpoint must not still list the deleted row, or this
+    // run skips it and writes a lockfile naming a vector that is not there.
+    vi.resetModules();
+    const { runPipeline, provider, db } = await setupPipelineWithFakes();
+    await runPipeline({
+      file,
+      config: {},
+      env: {},
+      resolved,
+      overrides: { collection: "second", batchSize: 1, concurrency: 1 },
+    });
+
+    const embedded = provider.embed.mock.calls.flatMap((call) => call[0] as string[]);
+    expect(embedded.some((text) => text.includes(first))).toBe(true);
+    expect(embedded.some((text) => text.includes(second))).toBe(true);
+    expect(db.stored.size).toBeGreaterThanOrEqual(2);
   });
 
   it("re-embeds retained chunks when the adapter cannot refresh metadata", async () => {

@@ -7,7 +7,7 @@
 Two commands do the work. `embed` ingests files once, and re-runs are incremental: unchanged files cost zero API calls, and an edited file re-embeds only the chunks whose text or structural position changed. `sync` keeps one collection matching a folder: it ingests exactly what `embed` would for the same inputs, records every source in a manifest, and with `--prune` deletes the vectors of documents you removed.
 
 - **Reconciling sync.** `auto-embed sync ./docs --collection handbook` records every source in a per-collection manifest; `--prune` removes the vectors of documents no longer in the folder. `--dry-run` reports what would change without spending anything.
-- **Incremental per chunk, not per file.** Chunk IDs are content-addressed over the source path, a structural locator (header breadcrumb, page, JSON path, row, line) and the chunk text. Inserting a markdown section re-embeds that section, moving the checkout re-embeds nothing, renaming a file re-embeds it — and inserting a CSV row or JSONL line re-embeds the records after it, because their positions move.
+- **Incremental per chunk, not per file.** Chunk IDs are content-addressed over the source path, a structural locator (header breadcrumb, page, JSON path) and the chunk text. Inserting a markdown section or a CSV row re-embeds that record, moving the checkout re-embeds nothing, and renaming a file re-embeds it.
 - **Zero-key prototype.** `--local` runs end-to-end with fastembed + Chroma — no API keys.
 - **5 embedding providers, 4 vector DBs.** OpenAI · Google · Voyage · Cohere · fastembed. pgvector · Pinecone · Qdrant · Chroma.
 - **Per-database collection names.** Derived names are normalised to the target's rules, and an illegal explicit `--collection` fails before any embedding spend.
@@ -19,7 +19,7 @@ Sibling of [`auto-seed`](https://www.npmjs.com/package/auto-seed) — same opini
 ## What's new
 
 - **Sync with prune.** `auto-embed sync` reconciles one collection against a durable manifest: added, updated, unchanged and missing sources, an optional `--prune` that deletes a retired source's vectors, and a `--dry-run` that predicts all of it. It never auto-reconciles a rename; it reports one. See [Syncing a collection](#syncing-a-collection) and [`docs/sync.md`](./docs/sync.md).
-- **Content-addressed chunk IDs.** A chunk's ID depends on its source, its structural position and its text — not on a global chunk index or the absolute path. Moves are free, insertions are cheap, and a chunker-version bump (`6`) makes the first run after an upgrade re-embed each file once.
+- **Content-addressed chunk IDs.** A chunk's ID depends on its source, its structural position and its text — not on a global chunk index or the absolute path. Moves are free, insertions are cheap, and a chunker-version bump (`7`) makes the first run after an upgrade re-embed each file once.
 - **Per-vector-DB collection naming.** Chroma, pgvector, Pinecone and Qdrant each accept a different set of names. Derived names are normalised per target; an explicit name is validated before the first embedding call. See [Collection names](#collection-names).
 - **CI that runs.** Four legs (Ubuntu Node 20 and 22, macOS 22, Windows 22) on `npm ci` against a committed `package-lock.json`, with no commit-message gate.
 
@@ -325,7 +325,11 @@ Each chunk gets a deterministic ID:
 sha256("auto-embed:chunk:v1" NUL chunkerVersion NUL sourceKey NUL locator NUL ordinal NUL text)[:16]
 ```
 
-The fields are joined by NUL bytes. `sourceKey` is the source path relative to the working directory. `locator` is structural — a header breadcrumb, PDF page, JSON path, CSV row or JSONL line — never a document-wide chunk offset, so a Markdown insertion does not shift its neighbours. A CSV row or JSONL line *is* a position, so inserting one above others moves them and they re-embed. `ordinal` keeps byte-identical chunks that share one locator distinct. The ID hashes content and structure only — not the provider or the model — and it is the row key in the collection, so identical bytes at the same relative path produce the same IDs on any machine and in any checkout directory.
+The fields are joined by NUL bytes. `sourceKey` is the source path relative to the working directory. `locator` is structural — a header breadcrumb, PDF page or JSON path — never a document-wide chunk offset, so a Markdown insertion does not shift its neighbours.
+
+A CSV row or JSONL line has no structure beyond itself: its row or line number is only its position in the current file, so the locator for a record is the constant `record` and the row/line number is kept in the chunk metadata for display, not used for identity. A record's ID therefore depends on its text and on how many byte-identical copies of that text preceded it — the `ordinal` — and nothing else. Inserting a row above others changes only the new row's ID; deleting a row retires exactly that row's ID; two byte-identical rows stay distinct because the second gets `ordinal` 1. The trade-off is that byte-identical rows are interchangeable: deleting the first of two identical rows leaves the survivor carrying the ID the deleted one had, because the bytes are indistinguishable — and since the vectors are identical too, nothing needs re-embedding.
+
+`ordinal` keeps byte-identical chunks that share one locator distinct. The ID hashes content and structure only — not the provider or the model — and it is the row key in the collection, so identical bytes at the same relative path produce the same IDs on any machine and in any checkout directory.
 
 A per-file lockfile lives at `./.auto-embed/<sha256(sourceKey)[:16]>.lock.json`; a per-collection manifest lives under `./.auto-embed/manifests/`. The directory is ignored by default because it also contains temporary job/evaluation state. Teams that deliberately share idempotency state with CI can force-add only the stable `*.lock.json` files; do not commit job state or local evaluation output.
 
@@ -336,9 +340,9 @@ The plan is a small JSON document describing how to chunk one file: splitter typ
 ### Re-run semantics
 
 - File hash, plan, model and chunk set unchanged → skip, `up to date`, **zero API calls**.
-- File content changed → diff chunk IDs; embed only the new ones; delete the removed ones after the replacements land. A chunk whose text is unchanged but whose position metadata moved is refreshed in place where the adapter supports it, and re-embedded where it does not.
+- File content changed → diff chunk IDs; embed only the new ones; delete the removed ones after the replacements land. A chunk whose text is unchanged but whose position metadata moved is refreshed in place where the adapter supports it (in batches for Chroma, which caps each write) and re-embedded where it does not. When a metadata key the plan used to emit is gone, the chunk is deleted and re-upserted: Chroma merges payload keys on upsert as well as on update, and so do Qdrant and Pinecone, so re-embedding alone would leave the stale key behind (pgvector replaces the whole payload, and the delete-first path is harmless there).
 - Embedding model, provider or dimensions changed → refuse to write, so a populated collection never mixes vector spaces. Use `--force` to replace every chunk, or pick a fresh `--collection` (a dimension change needs a fresh collection either way). `--force` only covers the sources in the run: anything left out keeps its old vectors and its manifest entry still names the old model, so a model change means running over the whole collection or starting a new one.
-- `CHUNKER_VERSION` changed (this release ships `6`) → every ID changes. The first run after an upgrade re-embeds each file once and deletes the superseded rows; runs after that are incremental again. This is a one-time cost, not a permanent regression.
+- `CHUNKER_VERSION` changed (this release ships `7`) → every ID changes. The first run after an upgrade re-embeds each file once and deletes the superseded rows; runs after that are incremental again. This is a one-time cost, not a permanent regression.
 
 ### Crash recovery
 
@@ -370,8 +374,8 @@ Measured on this tree, with the command that produced each number:
 
 | Metric | Measured | Command |
 |---|---|---|
-| Tests | 377 passing across 25 files | `npm test` |
-| npm archive | ≈197 KB packed, ≈832 KB unpacked | `node test/release-check.mjs` |
+| Tests | 396 passing across 26 files | `npm test` |
+| npm archive | ≈202 KB packed, ≈845 KB unpacked | `node test/release-check.mjs` |
 | Cold start | median 187 ms, range 130–418 ms, over 30 runs at load average 1–9; each run prints the max of its own three `--help` starts, against a 500 ms budget | `for i in $(seq 30); do node test/release-check.mjs; done` |
 
 Two caveats on those rows. The archive contains this README, so its byte count

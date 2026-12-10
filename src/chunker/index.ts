@@ -8,7 +8,7 @@ import { countTokensSync, primeTokenizer } from "./tokens.js";
 import { lockfileSourceKey } from "../lockfile.js";
 
 /** Bump on ANY chunker algorithm change. Invalidates all lockfiles. */
-export const CHUNKER_VERSION = "6";
+export const CHUNKER_VERSION = "7";
 
 export interface Chunk {
   id: string;
@@ -19,9 +19,13 @@ export interface Chunk {
 /**
  * A chunk's place in the document's *structure* rather than in its byte stream:
  * the heading breadcrumb for markdown/html/docx, the page for pdf, the JSON path
- * for structured documents, the record's row/line for csv/jsonl. Unstructured
- * sources fall back to one "block" locator. Deliberately excludes document-wide
- * chunk offsets: inserting a section must not shift any other chunk's locator.
+ * for structured documents. A csv row or jsonl line has no structure beyond
+ * itself — its row/line number is only its position in the current file — so it
+ * contributes the constant "record" locator and is identified by its text, with
+ * the ordinal separating byte-identical records. Unstructured sources fall back
+ * to one "block" locator. Deliberately excludes document-wide chunk offsets and
+ * record positions: inserting a section or a record must not shift any other
+ * chunk's locator.
  */
 function structuralLocator(meta: Record<string, unknown>): string {
   if (Array.isArray(meta.headerPath)) {
@@ -32,8 +36,8 @@ function structuralLocator(meta: Record<string, unknown>): string {
   }
   if (typeof meta.pageNumber === "number") return `page:${meta.pageNumber}`;
   if (typeof meta.keyPath === "string") return `key:${meta.keyPath}`;
-  if (typeof meta.row === "number") return `row:${meta.row}`;
-  if (typeof meta.line === "number") return `line:${meta.line}`;
+  if (typeof meta.row === "number") return "record";
+  if (typeof meta.line === "number") return "record";
   return "block";
 }
 

@@ -357,7 +357,12 @@ describe("runSync", () => {
     const report = await runSync(syncInput(["a.md"]));
 
     const deleted = db.deleteByIds.mock.calls.flatMap((call) => call[1] as string[]);
-    expect(new Set(deleted)).toEqual(new Set(v1Ids));
+    // The stale ids go first, from sync's manifest reconciliation. The live ones
+    // are then deleted and re-upserted by the pipeline: this run returns to a
+    // collection an earlier run already wrote, so its rows are replaced rather
+    // than merged into.
+    for (const id of v1Ids) expect(deleted).toContain(id);
+    expect(new Set(deleted)).toEqual(new Set([...v1Ids, ...v2Ids]));
     expect(report.sources[0]!.vectorsDeleted).toBe(v1Ids.length);
     expect(report.vectorsDeleted).toBe(v1Ids.length);
   });

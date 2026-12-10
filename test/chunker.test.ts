@@ -38,7 +38,7 @@ describe("chunkId determinism", () => {
   });
 
   it("uses CHUNKER_VERSION in the hash", () => {
-    expect(CHUNKER_VERSION).toBe("6");
+    expect(CHUNKER_VERSION).toBe("7");
   });
 });
 
@@ -474,5 +474,111 @@ describe("content-addressed chunk identity", () => {
     const after = await ids("guide.md", doc([...sections].reverse()));
     expect(after).not.toEqual(before);
     expect([...after].sort()).toEqual([...before].sort());
+  });
+});
+
+describe("record identity for CSV and JSONL", () => {
+  const parseRecords = async (name: string, body: string) => {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "auto-embed-records-"));
+    const file = path.join(dir, name);
+    await fsp.writeFile(file, body);
+    return { dir, doc: await parseFile(file) };
+  };
+  // The source key is pinned so IDs do not depend on the temp directory.
+  const chunkRecords = async (name: string, body: string) => {
+    const { dir, doc } = await parseRecords(name, body);
+    try {
+      return await chunkDocument(doc, heuristicPlan({ sourcePath: name, embeddingModel: "text-embedding-3-small" }), {
+        sourceKey: name,
+      });
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  };
+  const byText = (chunks: { id: string; text: string }[]) =>
+    new Map(chunks.map((chunk) => [chunk.text, chunk.id]));
+
+  const csv = (...rows: string[]) => ["id,name", ...rows].join("\n") + "\n";
+  const jsonl = (...lines: object[]) => lines.map((line) => JSON.stringify(line)).join("\n") + "\n";
+
+  it("keeps CSV row IDs when a row is inserted at the top", async () => {
+    const before = await chunkRecords("people.csv", csv("1,Ada", "2,Alan", "3,Grace"));
+    const after = await chunkRecords("people.csv", csv("0,Inserted", "1,Ada", "2,Alan", "3,Grace"));
+
+    expect(before).toHaveLength(3);
+    expect(after).toHaveLength(4);
+    const afterIds = byText(after);
+    for (const chunk of before) expect(afterIds.get(chunk.text)).toBe(chunk.id);
+    // The row number is still there for display, it just is not the identity:
+    // Alan moved from row 2 to row 3 and kept his ID.
+    expect(after[2]!.meta.row).toBe(3);
+    expect(after[0]!.meta.row).toBe(1);
+  });
+
+  it("keeps JSONL line IDs when a line is inserted at the top", async () => {
+    const before = await chunkRecords(
+      "events.jsonl",
+      jsonl({ id: 1, name: "Ada" }, { id: 2, name: "Alan" }),
+    );
+    const after = await chunkRecords(
+      "events.jsonl",
+      jsonl({ id: 0, name: "Inserted" }, { id: 1, name: "Ada" }, { id: 2, name: "Alan" }),
+    );
+
+    expect(before).toHaveLength(2);
+    expect(after).toHaveLength(3);
+    const afterIds = byText(after);
+    for (const chunk of before) expect(afterIds.get(chunk.text)).toBe(chunk.id);
+    expect(after[1]!.meta.line).toBe(2);
+  });
+
+  it("keeps byte-identical duplicate records distinct on both sides of a CSV", async () => {
+    const chunks = await chunkRecords("dupes.csv", csv("1,Ada", "2,Alan", "1,Ada"));
+    expect(chunks).toHaveLength(3);
+    expect(new Set(chunks.map((chunk) => chunk.id)).size).toBe(3);
+    expect(chunks[0]!.text).toBe(chunks[2]!.text);
+    expect(chunks[0]!.id).not.toBe(chunks[2]!.id);
+  });
+
+  it("keeps duplicate JSONL lines distinct and stable under an insertion above them", async () => {
+    const before = await chunkRecords("dupes.jsonl", jsonl({ id: 1 }, { id: 1 }));
+    const after = await chunkRecords("dupes.jsonl", jsonl({ id: 0 }, { id: 1 }, { id: 1 }));
+
+    expect(before).toHaveLength(2);
+    expect(before[0]!.id).not.toBe(before[1]!.id);
+    expect(after).toHaveLength(3);
+    expect(after.slice(1).map((chunk) => chunk.id)).toEqual(before.map((chunk) => chunk.id));
+  });
+
+  it("retires the deleted row's ID and leaves every other row alone", async () => {
+    const before = await chunkRecords("people.csv", csv("1,Ada", "2,Alan", "3,Grace"));
+    const after = await chunkRecords("people.csv", csv("1,Ada", "3,Grace"));
+
+    const removed = before.filter((chunk) => !after.some((kept) => kept.id === chunk.id));
+    expect(removed).toHaveLength(1);
+    expect(removed[0]!.text).toContain("Alan");
+    const beforeIds = new Set(before.map((chunk) => chunk.id));
+    // The remaining rows keep their IDs; nothing re-points at the deleted one.
+    for (const chunk of after) expect(beforeIds.has(chunk.id)).toBe(true);
+  });
+
+  it("keeps one ID per surviving copy when a duplicate row is deleted", async () => {
+    const before = await chunkRecords("dupes.csv", csv("1,Ada", "2,Alan", "1,Ada"));
+    const after = await chunkRecords("dupes.csv", csv("1,Ada", "2,Alan"));
+
+    expect(after).toHaveLength(2);
+    expect(after.map((chunk) => chunk.id).sort()).toEqual(
+      before.slice(0, 2).map((chunk) => chunk.id).sort(),
+    );
+  });
+
+  it("gives a changed record a new ID without disturbing its neighbours", async () => {
+    const before = await chunkRecords("people.csv", csv("1,Ada", "2,Alan", "3,Grace"));
+    const after = await chunkRecords("people.csv", csv("1,Ada", "2,Alan Turing", "3,Grace"));
+
+    const afterIds = byText(after);
+    expect(afterIds.get(before[0]!.text)).toBe(before[0]!.id);
+    expect(afterIds.get(before[2]!.text)).toBe(before[2]!.id);
+    expect(afterIds.get(before[1]!.text)).toBeUndefined();
   });
 });

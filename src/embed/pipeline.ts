@@ -5,6 +5,7 @@ import { EmbeddingProviderName, VectorDbName } from "../config/schema.js";
 import { AutoEmbedError, ExitCode } from "../errors.js";
 import {
   checkpointJob,
+  forgetCompletedChunks,
   JobSpec,
   loadOrCreateJob,
   removeJob,
@@ -144,7 +145,7 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
   const oldIds = previous?.chunks.map((c) => c.id) ?? [];
   const newIds = chunks.map((c) => c.id);
   const diff = diffChunks(oldIds, newIds);
-
+  const lockedMeta = new Map((previous?.chunks ?? []).map((c) => [c.id, c.meta]));
   if (previous && !input.force) {
     const integrityIssue = lockfileIntegrityCheck(previous, input.resolved, plan, dim);
     if (integrityIssue) {
@@ -159,7 +160,13 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
       previous.planHash === planHash &&
       previous.chunks.length === chunks.length &&
       diff.added.length === 0 &&
-      diff.removed.length === 0
+      diff.removed.length === 0 &&
+      // A pending replacement means a row may be missing from the collection:
+      // this run has to replace it, never report the source as unchanged.
+      (previous.pending?.length ?? 0) === 0 &&
+      // Metadata is part of what a run rewrites, so a changed payload is not
+      // "up to date" even when every ID survived.
+      chunks.every((c) => sameMeta(lockedMeta.get(c.id), c.meta))
     ) {
       await removeJob({
         sourcePath: input.file,
@@ -170,6 +177,7 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
         dimensions: dim,
         collection: plan.collection,
         vectorDb: input.resolved.db,
+        chunkerVersion: CHUNKER_VERSION,
         targetChunkIds: [],
         removedChunkIds: [],
       });
@@ -191,24 +199,64 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
     env,
     local: input.local,
   });
+  // A lockfile is keyed by source, not by target: one written for another
+  // collection or vector DB describes rows this run will not touch. Deriving a
+  // wholesale replacement from it would delete a row in the collection this run
+  // targets because a *different* collection's payload lost a key.
+  const sameTarget =
+    Boolean(previous) &&
+    previous!.collection === plan.collection &&
+    previous!.vectorDb === db.name;
+  // A lock written for another target says nothing about this one: none of its
+  // chunk rows exist in the collection this run writes, so every chunk is new
+  // here and a "kept" chunk must be embedded rather than refreshed in place.
+  const retargeted = Boolean(previous) && !sameTarget;
 
   // Membership, not position: a chunk is unchanged when its content-addressed
   // ID is anywhere in the previous lock, so reordering sections re-embeds nothing.
   const keptIds = new Set(diff.kept);
-  const lockedMeta = new Map((previous?.chunks ?? []).map((c) => [c.id, c.meta]));
   // A retained chunk's text is identical but its position counters are not, so its
   // stored payload would go stale. Those rows are refreshed in place when the
   // adapter supports it; otherwise they are re-embedded, since a stale payload is
   // worse than paying for an embedding of unchanged text.
-  const metaOnly =
-    input.force || input.captureVectors
+  const staleMeta =
+    input.force || input.captureVectors || retargeted
       ? []
       : chunks.filter((c) => keptIds.has(c.id) && !sameMeta(lockedMeta.get(c.id), c.meta));
+  // Chroma merges payload keys on upsert as well as on update (verified against
+  // chromadb 3.4.3: upsert, update and explicit nulls all leave the old key), and
+  // Qdrant's setPayload and Pinecone's update merge for the same reason. A key the
+  // new plan no longer emits would survive there forever, leaving the database
+  // disagreeing with the lockfile. Delete-then-upsert replaces a payload on every
+  // adapter — including pgvector, which replaces the whole jsonb — so a chunk that
+  // lost a key goes through that path regardless of what the adapter does.
+  const droppedKeys = (c: PipelineChunk): boolean => {
+    const locked = lockedMeta.get(c.id);
+    return Boolean(locked) && Object.keys(locked!).some((key) => !(key in c.meta));
+  };
+  // --force and vector export re-send every chunk, so they must replace these
+  // rows too: a fresh vector merged over the old payload keeps the stale key.
+  //
+  // A chunk whose row a previous run deleted but never replaced (the run died
+  // between the delete and the upsert) is absent from the lockfile, so its
+  // dropped keys cannot be observed from `lockedMeta`: it would look like a plain
+  // addition, and a merging adapter would keep the stale payload key forever.
+  // `pending` keeps that intent across runs.
+  const pendingFromLock = new Set(sameTarget ? previous?.pending ?? [] : []);
+  const retiredMeta = sameTarget
+    ? chunks.filter((c) => (lockedMeta.has(c.id) && droppedKeys(c)) || pendingFromLock.has(c.id))
+    : [];
+  const retiredIds = new Set(retiredMeta.map((c) => c.id));
+  const metaOnly = staleMeta.filter((c) => !retiredIds.has(c.id));
+  const metaOnlyIds = new Set(metaOnly.map((c) => c.id));
   const canRefreshMetadata = typeof db.updateMetadata === "function";
-  const toEmbed = input.force || input.captureVectors
+  const toEmbed = input.force || input.captureVectors || retargeted
     ? chunks
     : chunks.filter(
-        (c) => !keptIds.has(c.id) || (!canRefreshMetadata && metaOnly.includes(c)),
+        (c) =>
+          !keptIds.has(c.id) ||
+          retiredIds.has(c.id) ||
+          (!canRefreshMetadata && metaOnlyIds.has(c.id)),
       );
   const embedIds = new Set(toEmbed.map((chunk) => chunk.id));
   const embeddedTokens = chunks.reduce(
@@ -225,6 +273,7 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
     dimensions: dim,
     collection: plan.collection,
     vectorDb: input.resolved.db,
+    chunkerVersion: CHUNKER_VERSION,
     targetChunkIds: toEmbed.map((chunk) => chunk.id),
     removedChunkIds: diff.removed,
   };
@@ -238,7 +287,12 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
       reset: Boolean(input.force || input.captureVectors),
     });
     const completed = new Set(job.completedChunkIds);
-    const remaining = toEmbed.filter((chunk) => !completed.has(chunk.id));
+    // A retired chunk is dropped and re-upserted, so a checkpoint from an earlier
+    // attempt of this job must not skip it: it would be deleted and never come
+    // back.
+    const remaining = toEmbed.filter(
+      (chunk) => !completed.has(chunk.id) || retiredIds.has(chunk.id),
+    );
     const remainingIds = new Set(remaining.map((chunk) => chunk.id));
     if (completed.size > 0) {
       log.info(
@@ -251,6 +305,26 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
       log.info(pc.dim(`embedding ${remaining.length} new chunk${remaining.length === 1 ? "" : "s"} via ${provider.name}…`));
     }
 
+    // A record that is about to be dropped leaves the lockfile's `chunks` before
+    // the delete is sent, not after it returns: a dropped connection can hide a
+    // delete the server already applied, and a lockfile that still vouches for
+    // the row makes the next run skip it forever. `pending` carries the
+    // replacement intent forward, so a run that dies here does not turn the
+    // chunk into a plain addition whose upsert would merge the stale key back in.
+    const stillPending = new Set([...pendingFromLock, ...retiredIds]);
+    if (lock && sameTarget && stillPending.size > 0) {
+      await writeLockfile({
+        ...lock,
+        chunks: lock.chunks.filter((chunk) => !stillPending.has(chunk.id)),
+        // Carried forward, not overwritten: an ID a previous run retracted and
+        // this plan no longer produces still needs its row deleted.
+        pending: [...stillPending],
+      });
+    }
+
+    // Rows whose payload must be replaced wholesale are deleted inside the batch
+    // commit, directly before their upsert, so no provider call can fail between
+    // the two.
     let commitTail: Promise<void> = Promise.resolve();
     const embedded = await embedChunkStream(
       selectChunks(chunkSource(source, plan), remainingIds),
@@ -264,6 +338,23 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
       collect: Boolean(input.captureVectors),
       onBatch: (rows) => {
         const commit = commitTail.then(async () => {
+          // On a retarget the destination's payload is unknown, so every row is
+          // replaced: a merging upsert over a row some earlier run left there
+          // would keep keys this plan does not emit.
+          const replace = rows.map((row) => row.id).filter((id) => retargeted || retiredIds.has(id));
+          if (replace.length > 0) {
+            // A merging adapter keeps keys of a payload it overwrites, so the old
+            // row has to go before the replacement lands. The lockfile already
+            // stopped vouching for these IDs above, so an interrupted commit
+            // costs a re-embed and never a silently missing row.
+            //
+            // Forgetting first is what makes that true for a *retarget* too: a
+            // job from an earlier plan still lists these IDs as written, and its
+            // retry would otherwise skip a row this commit deleted and publish a
+            // lockfile naming a vector that is gone.
+            await forgetCompletedChunks(input.file, replace);
+            await db.deleteByIds(plan.collection, replace);
+          }
           await db.upsert(plan.collection, rows);
           job = await checkpointJob(job, rows.map((row) => row.id));
         });
@@ -280,7 +371,18 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
         metaOnly.map((c) => ({ id: c.id, meta: c.meta })),
       );
     }
-    if (diff.removed.length > 0) await db.deleteByIds(plan.collection, diff.removed);
+    // Chunks a previous run retracted that the current plan no longer produces
+    // are deleted: their rows may or may not still exist.
+    const newIdSet = new Set(newIds);
+    const orphanedPending = [...pendingFromLock].filter((id) => !newIdSet.has(id));
+    const toDelete = [...diff.removed, ...orphanedPending];
+    if (toDelete.length > 0) {
+      await db.deleteByIds(plan.collection, toDelete);
+      // A checkpoint that still lists a deleted row would let a later run with
+      // this source resume and skip it, publishing a lockfile entry for a vector
+      // that no longer exists.
+      await forgetCompletedChunks(input.file, toDelete);
+    }
 
     const newLock: Lockfile = {
       version: 1,
@@ -296,6 +398,7 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
       // Every chunk's stored payload now matches its current metadata, whether it
       // was re-embedded or refreshed in place.
       chunks: chunks.map((c) => ({ id: c.id, meta: c.meta })),
+      pending: [],
       timestamp: new Date().toISOString(),
     };
     const lockfilePath = await writeLockfile(newLock);
