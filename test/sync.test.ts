@@ -679,5 +679,80 @@ describe("runSync", () => {
     expect(db.deleteByIds).not.toHaveBeenCalled();
     expect(await manifestSourcePaths()).toEqual(["a.md", "b.md"]);
   });
+  it("drops the lockfile of a source whose rows an orphan prune deleted", async () => {
+    await writeSource("a.md", "# A\n\nalpha body text.\n");
+    await writeSource("gone.md", "# Gone\n\nrows with no manifest entry left.\n");
+    const first = installFakes();
+    await runSync(syncInput(["a.md", "gone.md"]));
+    const goneIds = await lockIds("gone.md");
+    const goneLock = lockfilePathFor(path.join(tmp, "gone.md"), tmp);
+    expect(await fsp.stat(goneLock).catch(() => null)).not.toBeNull();
+
+    await fsp.rm(manifestPathFor(COLLECTION, "chroma", tmp), { force: true });
+    const { db } = installFakes(1536, first.db.rows, first.db.sourcePaths);
+    await runSync(syncInput(["a.md"]));
+    await runSync(syncInput(["a.md"], { pruneOrphans: true }));
+
+    for (const id of goneIds) expect(db.rows.has(id)).toBe(false);
+    // Its lockfile must go too: left behind, the source would return as
+    // "up to date" and be recorded without embedding the missing rows again.
+    expect(await fsp.stat(goneLock).catch(() => null)).toBeNull();
+
+    await writeSource("gone.md", "# Gone\n\nrows with no manifest entry left.\n");
+    const { provider } = installFakes();
+    await runSync(syncInput(["a.md", "gone.md"]));
+    expect(provider.embed).toHaveBeenCalled();
+  });
+
+  it("keeps the lockfile of a source that still has claimed rows", async () => {
+    await writeSource("a.md", "# A\n\nalpha body text.\n");
+    const first = installFakes();
+    await runSync(syncInput(["a.md"]));
+    const aLock = lockfilePathFor(path.join(tmp, "a.md"), tmp);
+
+    const { db } = installFakes(1536, first.db.rows, first.db.sourcePaths);
+    await runSync(syncInput(["a.md"], { pruneOrphans: true }));
+
+    expect(db.deleteByIds).not.toHaveBeenCalled();
+    expect(await fsp.stat(aLock).catch(() => null)).not.toBeNull();
+  });
+
+  it("previews orphans against the manifest the run would write", async () => {
+    await writeSource("a.md", "# A\n\nalpha body text.\n");
+    await writeSource("lost.md", "# Lost\n\nrows whose entry is gone.\n");
+    const first = installFakes();
+    await runSync(syncInput(["a.md", "lost.md"]));
+    const lostIds = await lockIds("lost.md");
+    await fsp.rm(manifestPathFor(COLLECTION, "chroma", tmp), { force: true });
+
+    const { db } = installFakes(1536, first.db.rows, first.db.sourcePaths);
+    const report = await runSync(syncInput(["a.md"], { pruneOrphans: true, dryRun: true }));
+
+    // a.md's rows are what the rebuilt manifest would claim; only lost.md's are
+    // orphans, exactly as the real run would find them.
+    expect(report.orphans).toEqual([{ sourcePath: "lost.md", vectors: lostIds.length }]);
+    expect(report.orphanVectors).toBe(lostIds.length);
+    expect(db.deleteByIds).not.toHaveBeenCalled();
+  });
+
+  it("does not count a pruned source's rows as orphans as well", async () => {
+    await writeSource("a.md", "# A\n\nalpha body text.\n");
+    await writeSource("b.md", "# B\n\nbeta body text.\n");
+    const first = installFakes();
+    await runSync(syncInput(["a.md", "b.md"]));
+    const bIds = await lockIds("b.md");
+    await fsp.rm(path.join(tmp, "b.md"));
+
+    const { db } = installFakes(1536, first.db.rows, first.db.sourcePaths);
+    const report = await runSync(
+      syncInput(["a.md"], { prune: true, pruneOrphans: true, dryRun: true, scopes: [tmp] }),
+    );
+
+    expect(report.pruned).toEqual([{ sourcePath: "b.md", vectors: bIds.length }]);
+    expect(report.orphans).toEqual([]);
+    expect(report.orphanVectors).toBe(0);
+    expect(report.vectorsWouldDelete).toBe(bIds.length);
+    expect(db.deleteByIds).not.toHaveBeenCalled();
+  });
 });
 

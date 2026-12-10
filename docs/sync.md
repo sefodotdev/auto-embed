@@ -106,6 +106,11 @@ alongside `--prune` and needs no `--prune-all`. It reaches only rows the manifes
 cannot attribute: if the collection is shared with another writer, that writer's
 rows are orphans too — reconcile a collection you own.
 
+When every row a source's lockfile names was deleted, that lockfile is removed
+too, so re-adding the source later re-embeds instead of reporting it up to date
+against rows that are gone. A source that still owns claimed rows keeps its
+lockfile even if a stray row of its own was swept.
+
 ## Renames and model changes
 
 A missing source whose content hash reappears at a new path is reported as a

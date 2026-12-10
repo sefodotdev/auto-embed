@@ -199,20 +199,22 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
     else report.usdSaved = (report.usdSaved ?? 0) + usd;
   };
 
+  // Chunk ids a dry run's preview produced, which is what its manifest would
+  // claim if it were written.
+  const previewedIds = new Map<string, string[]>();
   for (const [sourcePath, { file, plan }] of visited) {
     if (input.dryRun) {
-      record(
-        await previewSource({
-          file,
-          plan,
-          sourcePath,
-          known,
-          resolved: input.resolved,
-          baseDir,
-          force: input.force,
-        }),
-        plan.embeddingModel,
-      );
+      const preview = await previewSource({
+        file,
+        plan,
+        sourcePath,
+        known,
+        resolved: input.resolved,
+        baseDir,
+        force: input.force,
+      });
+      previewedIds.set(sourcePath, preview.chunkIds);
+      record(preview.result, plan.embeddingModel);
       continue;
     }
     const ingested = await ingestSource({ input, file, plan, sourcePath, known, baseDir });
@@ -303,24 +305,25 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
     // half-failed sync left behind are named by no entry, so the collection
     // itself is the only place that can attest to them.
     //
-    // What counts as claimed is the manifest this run leaves behind. A dry run
-    // leaves the current one in place and creates no rows, so its claims are the
-    // entries already on disk — not the (empty) preview results.
+    // Claims are the manifest this run leaves behind, so a dry run has to model
+    // the one it would write: the previewed chunk ids for every source it
+    // visits, plus the entries it keeps. Rows already scheduled for pruning are
+    // excluded from the scan — the real run deletes them as pruned sources, not
+    // as orphans, and reporting them twice would overstate the damage.
     const prunedPaths = new Set(report.pruned.map((entry) => entry.sourcePath));
     const claimed = new Set<string>();
-    if (input.dryRun) {
-      for (const entry of previous?.sources ?? []) {
-        if (prunedPaths.has(entry.sourcePath)) continue;
-        for (const id of entry.chunkIds) claimed.add(id);
-      }
-    } else {
-      for (const entry of visitedEntries) for (const id of entry.chunkIds) claimed.add(id);
-      for (const entry of missingEntries) {
-        if (prunedPaths.has(entry.sourcePath)) continue;
-        for (const id of entry.chunkIds) claimed.add(id);
-      }
+    for (const entry of visitedEntries) for (const id of entry.chunkIds) claimed.add(id);
+    for (const ids of previewedIds.values()) for (const id of ids) claimed.add(id);
+    for (const entry of input.dryRun ? previous?.sources ?? [] : missingEntries) {
+      if (prunedPaths.has(entry.sourcePath)) continue;
+      for (const id of entry.chunkIds) claimed.add(id);
     }
-    const orphans = await scanOrphans(input, claimed);
+    const prunedIds = new Set<string>();
+    for (const entry of input.dryRun ? previous?.sources ?? [] : missingEntries) {
+      if (!prunedPaths.has(entry.sourcePath)) continue;
+      for (const id of entry.chunkIds) prunedIds.add(id);
+    }
+    const orphans = await scanOrphans(input, claimed, prunedIds);
     report.orphans = orphans.groups;
     report.orphanVectors = orphans.ids.length;
     if (!input.dryRun && orphans.ids.length > 0) {
@@ -334,6 +337,20 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
         await db.deleteByIds(input.collection, orphans.ids);
       } finally {
         await db.close?.();
+      }
+      // A source whose rows were all deleted still has a lockfile claiming
+      // them. Left in place, the source would come back as "up to date" and be
+      // recorded in the manifest without a single upsert; dropping it makes a
+      // later re-add re-embed, exactly as a pruned source does. Only a lockfile
+      // whose whole chunk set went is dropped: a source still present can have
+      // a stray unclaimed row without losing its resumable state.
+      const orphanIds = new Set(orphans.ids);
+      for (const group of orphans.groups) {
+        if (group.sourcePath === null) continue;
+        const lock = await readLockfile(path.resolve(baseDir, group.sourcePath), baseDir);
+        if (!lock || lock.chunks.length === 0) continue;
+        if (!lock.chunks.every((chunk) => orphanIds.has(chunk.id))) continue;
+        await fsp.rm(lockfilePathFor(group.sourcePath, baseDir), { force: true });
       }
     }
   }
@@ -479,7 +496,7 @@ async function previewSource(args: {
   resolved: SyncInput["resolved"];
   baseDir: string;
   force?: boolean;
-}): Promise<SyncSourceResult> {
+}): Promise<{ result: SyncSourceResult; chunkIds: string[] }> {
   const { file, plan, sourcePath, known, resolved, baseDir, force } = args;
   await primeTokenizer();
   const source = await parseSource(file);
@@ -520,12 +537,15 @@ async function previewSource(args: {
     // No lockfile to reuse: the real run embeds every chunk even when a stale
     // manifest still lists this source as current.
     return {
-      sourcePath,
-      status: prior ? "updated" : "added",
-      chunkCount: ids.length,
-      embeddedCount: ids.length,
-      vectorsDeleted: staleVectorIds(prior, ids, known).length,
-      tokensReused: 0,
+      chunkIds: ids,
+      result: {
+        sourcePath,
+        status: prior ? "updated" : "added",
+        chunkCount: ids.length,
+        embeddedCount: ids.length,
+        vectorsDeleted: staleVectorIds(prior, ids, known).length,
+        tokensReused: 0,
+      },
     };
   }
 
@@ -533,13 +553,16 @@ async function previewSource(args: {
     // A forced run re-embeds every chunk, so a preview must not claim any
     // savings it would not deliver.
     return {
-      sourcePath,
-      status: prior ? "updated" : "added",
-      chunkCount: ids.length,
-      embeddedCount: ids.length,
-      // A forced run still deletes the chunks the new text no longer produces.
-      vectorsDeleted: staleVectorIds(prior, ids, known).length,
-      tokensReused: 0,
+      chunkIds: ids,
+      result: {
+        sourcePath,
+        status: prior ? "updated" : "added",
+        chunkCount: ids.length,
+        embeddedCount: ids.length,
+        // A forced run still deletes the chunks the new text no longer produces.
+        vectorsDeleted: staleVectorIds(prior, ids, known).length,
+        tokensReused: 0,
+      },
     };
   }
 
@@ -560,13 +583,16 @@ async function previewSource(args: {
     kept === previous.chunks.length;
   if (unchanged) reused = tokens.reduce((sum, count) => sum + count, 0);
   return {
-    sourcePath,
-    status: unchanged ? "unchanged" : prior ? "updated" : "added",
-    chunkCount: ids.length,
-    embeddedCount: unchanged ? 0 : ids.length - kept,
-    // The real run deletes exactly these; a preview has to count them too.
-    vectorsDeleted: unchanged ? 0 : staleVectorIds(prior, ids, known).length,
-    tokensReused: reused,
+    chunkIds: ids,
+    result: {
+      sourcePath,
+      status: unchanged ? "unchanged" : prior ? "updated" : "added",
+      chunkCount: ids.length,
+      embeddedCount: unchanged ? 0 : ids.length - kept,
+      // The real run deletes exactly these; a preview has to count them too.
+      vectorsDeleted: unchanged ? 0 : staleVectorIds(prior, ids, known).length,
+      tokensReused: reused,
+    },
   };
 }
 
@@ -578,6 +604,7 @@ async function previewSource(args: {
 async function scanOrphans(
   input: SyncInput,
   claimed: ReadonlySet<string>,
+  excluded: ReadonlySet<string> = new Set(),
 ): Promise<{ ids: string[]; groups: { sourcePath: string | null; vectors: number }[] }> {
   const db = await resolveVectorDb({
     db: input.resolved.db,
@@ -597,7 +624,7 @@ async function scanOrphans(
     const ids: string[] = [];
     const bySource = new Map<string | null, number>();
     for (const row of rows) {
-      if (claimed.has(row.id)) continue;
+      if (claimed.has(row.id) || excluded.has(row.id)) continue;
       ids.push(row.id);
       const key = row.sourcePath ?? null;
       bySource.set(key, (bySource.get(key) ?? 0) + 1);

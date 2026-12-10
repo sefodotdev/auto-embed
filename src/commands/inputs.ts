@@ -80,15 +80,24 @@ export async function expandInputArgs(
 
 /**
  * The absolute path tree each argument accounts for, used to decide whether a
- * prune may delete a manifest source. A literal path is its own scope; a glob
- * accounts for the directory its static prefix names, so `docs/**\/*.md` covers
- * everything under `docs/` and not the literal string with asterisks in it.
+ * prune may delete a manifest source. A path that exists is its own scope, and
+ * only an argument that resolves to nothing and looks dynamic is read as a glob
+ * — the same precedence `expandInputArgs` uses to decide what to ingest. Reading
+ * an existing `docs/[slug]` directory as a pattern would widen its scope to
+ * `docs/` and let a prune reach a sibling the operator never named.
  */
-export function inputScopes(inputs: readonly string[], cwd: string = process.cwd()): string[] {
-  return inputs.map((input) => {
-    if (isGlobPattern(input)) return globTarget(input, cwd).cwd;
-    return path.resolve(cwd, input);
-  });
+export async function inputScopes(
+  inputs: readonly string[],
+  cwd: string = process.cwd(),
+): Promise<string[]> {
+  const scopes: string[] = [];
+  for (const input of inputs) {
+    const direct = path.resolve(cwd, input);
+    const exists = (await lstatIfExists(direct)) !== null;
+    if (!exists && isGlobPattern(input)) scopes.push(globTarget(input, cwd).cwd);
+    else scopes.push(direct);
+  }
+  return scopes;
 }
 
 function globTarget(input: string, cwd: string): { cwd: string; pattern: string } {

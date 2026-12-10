@@ -101,7 +101,7 @@ export async function runSyncWorkflow(
       dryRun: opts.dryRun,
       overrides: { batchSize: opts.batchSize, concurrency: opts.concurrency },
       signal,
-      scopes: inputScopes(inputArgs, process.cwd()),
+      scopes: await inputScopes(inputArgs, process.cwd()),
     });
     printSyncReport(report);
   });

@@ -67,7 +67,13 @@ function sanitizePayload(meta: Record<string, unknown>, text: string): Record<st
  * by repeating the 16 hex chars (deterministic, reversible-by-prefix, and
  * the same input always maps to the same UUID so upsert/delete align).
  */
+const UUID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 function toQdrantId(chunkId: string): string {
+  // A scanned point with no `_chunkId` payload reports its native UUID, which
+  // is already a legal id: expanding it again would invent a different point
+  // and leave the orphan behind. Chunk ids are 16 hex chars and never match.
+  if (UUID_SHAPE.test(chunkId)) return chunkId;
   // Take 32 hex chars: chunkId twice gives us 32 deterministic hex chars.
   const hex = (chunkId + chunkId).slice(0, 32).padEnd(32, "0");
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
