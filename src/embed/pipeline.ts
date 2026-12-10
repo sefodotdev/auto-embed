@@ -145,7 +145,6 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
   const newIds = chunks.map((c) => c.id);
   const diff = diffChunks(oldIds, newIds);
   const lockedMeta = new Map((previous?.chunks ?? []).map((c) => [c.id, c.meta]));
-
   if (previous && !input.force) {
     const integrityIssue = lockfileIntegrityCheck(previous, input.resolved, plan, dim);
     if (integrityIssue) {
@@ -199,6 +198,14 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
     env,
     local: input.local,
   });
+  // A lockfile is keyed by source, not by target: one written for another
+  // collection or vector DB describes rows this run will not touch. Deriving a
+  // wholesale replacement from it would delete a row in the collection this run
+  // targets because a *different* collection's payload lost a key.
+  const sameTarget =
+    Boolean(previous) &&
+    previous!.collection === plan.collection &&
+    previous!.vectorDb === db.name;
 
   // Membership, not position: a chunk is unchanged when its content-addressed
   // ID is anywhere in the previous lock, so reordering sections re-embeds nothing.
@@ -230,10 +237,10 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
   // dropped keys cannot be observed from `lockedMeta`: it would look like a plain
   // addition, and a merging adapter would keep the stale payload key forever.
   // `pending` keeps that intent across runs.
-  const pendingFromLock = new Set(previous?.pending ?? []);
-  const retiredMeta = chunks.filter(
-    (c) => (lockedMeta.has(c.id) && droppedKeys(c)) || pendingFromLock.has(c.id),
-  );
+  const pendingFromLock = new Set(sameTarget ? previous?.pending ?? [] : []);
+  const retiredMeta = sameTarget
+    ? chunks.filter((c) => (lockedMeta.has(c.id) && droppedKeys(c)) || pendingFromLock.has(c.id))
+    : [];
   const retiredIds = new Set(retiredMeta.map((c) => c.id));
   const metaOnly = staleMeta.filter((c) => !retiredIds.has(c.id));
   const metaOnlyIds = new Set(metaOnly.map((c) => c.id));
@@ -300,7 +307,7 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
     // replacement intent forward, so a run that dies here does not turn the
     // chunk into a plain addition whose upsert would merge the stale key back in.
     const stillPending = new Set([...pendingFromLock, ...retiredIds]);
-    if (lock && stillPending.size > 0) {
+    if (lock && sameTarget && stillPending.size > 0) {
       await writeLockfile({
         ...lock,
         chunks: lock.chunks.filter((chunk) => !stillPending.has(chunk.id)),

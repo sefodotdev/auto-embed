@@ -760,7 +760,7 @@ describe("runPipeline", () => {
     expect((await readLockfile(file))?.pending).toEqual([]);
   });
 
-  it("keeps an orphaned pending ID when a later run fails before its delete", async () => {
+  it("keeps an orphaned pending ID when a later run retracts and then fails", async () => {
     const file = path.join(tmp, "doc.md");
     await fsp.writeFile(file, "# Guide\n\nKubernetes schedules containers in a cluster.\n");
     let lock: Lockfile | null = null;
@@ -776,14 +776,16 @@ describe("runPipeline", () => {
       lock = await readLockfile(file);
     }
 
-    // A run retracted this chunk and died, and the source has since been rewritten
-    // so the chunk is gone from the plan: its row still needs deleting.
-    const orphaned = lock!.chunks.map((c) => c.id);
-    await writeLockfile({ ...lock!, chunks: [], pending: orphaned });
-    await fsp.writeFile(file, "# Renamed\n\nKubernetes schedules containers in a cluster.\n");
+    // A run retracted the real chunk and died before replacing it; a later source
+    // edit dropped a second chunk whose row also still needs deleting. Both are
+    // outstanding, and the second is in neither the plan nor the lock's chunks.
+    const [real] = lock!.chunks.map((c) => c.id);
+    const orphan = "bbbbbbbbbbbbbbbb";
+    await writeLockfile({ ...lock!, chunks: [], pending: [real!, orphan] });
 
-    // The next run retracts its own chunk and then fails: the write it makes
-    // before deleting must carry the orphan forward, or that row is lost.
+    // This run still produces the real chunk, so it retracts it again and fails on
+    // the upsert: the write before its delete must keep the orphan pending, not
+    // replace the list with only what this plan retracts.
     vi.resetModules();
     const { runPipeline, db } = await setupPipelineWithFakes();
     db.upsert.mockRejectedValueOnce(new Error("db rejected the replacement"));
@@ -793,11 +795,46 @@ describe("runPipeline", () => {
         config: {},
         env: {},
         resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
-        overrides: { metadata: { owner: "ada" } },
       }),
     ).rejects.toThrow(/db rejected the replacement/);
 
-    expect((await readLockfile(file))?.pending ?? []).toEqual(expect.arrayContaining(orphaned));
+    expect((await readLockfile(file))?.pending).toEqual(expect.arrayContaining([real, orphan]));
+  });
+
+  it("does not retire another collection's rows when the target changes", async () => {
+    const file = path.join(tmp, "doc.md");
+    await fsp.writeFile(file, "# Guide\n\nKubernetes schedules containers in a cluster.\n");
+    let lock: Lockfile | null = null;
+    {
+      const { runPipeline } = await setupPipelineWithFakes();
+      await runPipeline({
+        file,
+        config: {},
+        env: {},
+        resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+        overrides: { collection: "first", metadata: { owner: "ada" } },
+      });
+      lock = await readLockfile(file);
+      expect(lock!.collection).toBe("first");
+    }
+
+    // The lock is keyed by source, so it still describes the "first" collection.
+    // Retiring from it here would delete the same chunk in "second" because a
+    // payload written elsewhere dropped `owner`.
+    vi.resetModules();
+    const { runPipeline, db } = await setupPipelineWithFakes();
+    db.stored.set(lock!.chunks[0]!.id, { ...lock!.chunks[0]!.meta });
+    await runPipeline({
+      file,
+      config: {},
+      env: {},
+      resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+      overrides: { collection: "second" },
+    });
+
+    expect(db.writes.filter((w) => w.op === "delete")).toHaveLength(0);
+    expect(db.stored.get(lock!.chunks[0]!.id)).toHaveProperty("owner");
+    expect((await readLockfile(file))?.pending ?? []).toEqual([]);
   });
 
   it("re-embeds retained chunks when the adapter cannot refresh metadata", async () => {
