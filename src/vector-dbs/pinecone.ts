@@ -1,6 +1,6 @@
 import { AutoEmbedError, ExitCode } from "../errors.js";
 import { Embedded } from "../embed/engine.js";
-import { CollectionInfo, VectorDB } from "./types.js";
+import { CollectionInfo, StoredRow, VectorDB } from "./types.js";
 
 interface PineconeArgs {
   apiKey: string;
@@ -14,6 +14,15 @@ interface PineconeIndexLike {
   /** Metadata-only record update; omitted values leave the vector alone. */
   update?(record: { id: string; metadata: Record<string, unknown> }): Promise<void>;
   deleteMany(arg: { ids: string[] } | string[]): Promise<void>;
+  /** Id-only listing, paginated; serverless indexes only. */
+  listPaginated?(options?: {
+    limit?: number;
+    paginationToken?: string;
+  }): Promise<{ vectors?: Array<{ id: string }>; pagination?: { next?: string } }>;
+  /** Metadata for a set of ids, used to attribute the listed ids to sources. */
+  fetch?(options: { ids: string[] }): Promise<{
+    records: Record<string, { id?: string; metadata?: Record<string, unknown> }>;
+  }>;
 }
 
 interface PineconeClientLike {
@@ -34,6 +43,10 @@ interface PineconeCtor {
 }
 
 const UPSERT_BATCH = 100;
+
+/** Page sizes when enumerating an index; pinecone caps ids at 100 per page. */
+const SCAN_PAGE = 100;
+const FETCH_BATCH = 100;
 
 function sanitizeMeta(meta: Record<string, unknown>): Record<string, string | number | boolean | string[]> {
   const out: Record<string, string | number | boolean | string[]> = {};
@@ -178,6 +191,56 @@ class PineconeAdapter implements VectorDB {
         ExitCode.VectorDb,
       );
     }
+  }
+
+  async scan(collection: string): Promise<readonly StoredRow[]> {
+    const idx = (await this.client()).index(collection);
+    if (typeof idx.listPaginated !== "function") {
+      throw new AutoEmbedError(
+        "pinecone: this SDK build cannot list index ids (serverless indexes only)",
+        ExitCode.VectorDb,
+        "Drop and re-sync the collection instead of pruning orphans.",
+      );
+    }
+    const ids: string[] = [];
+    let token: string | undefined;
+    try {
+      for (;;) {
+        const page = await idx.listPaginated({ limit: SCAN_PAGE, paginationToken: token });
+        for (const vector of page.vectors ?? []) ids.push(vector.id);
+        token = page.pagination?.next;
+        if (!token) break;
+      }
+    } catch (err) {
+      const msg = (err as Error).message ?? "";
+      if (/not found|NotFound|404/i.test(msg)) return [];
+      throw new AutoEmbedError(
+        `pinecone: failed to list "${collection}": ${msg}`,
+        ExitCode.VectorDb,
+      );
+    }
+    if (typeof idx.fetch !== "function" || ids.length === 0) {
+      return ids.map((id) => ({ id }));
+    }
+    const rows: StoredRow[] = [];
+    try {
+      for (let i = 0; i < ids.length; i += FETCH_BATCH) {
+        const batch = ids.slice(i, i + FETCH_BATCH);
+        const page = await idx.fetch({ ids: batch });
+        for (const id of batch) {
+          const meta = page.records[id]?.metadata;
+          const sourcePath =
+            meta && typeof meta.sourcePath === "string" ? meta.sourcePath : undefined;
+          rows.push({ id, sourcePath });
+        }
+      }
+    } catch (err) {
+      throw new AutoEmbedError(
+        `pinecone: failed to read metadata for "${collection}": ${(err as Error).message}`,
+        ExitCode.VectorDb,
+      );
+    }
+    return rows;
   }
 
   async deleteByIds(collection: string, ids: string[]): Promise<void> {

@@ -4,6 +4,24 @@ export interface CollectionInfo {
   dim: number;
 }
 
+/**
+ * One row as the collection itself remembers it. `sourcePath` is the value the
+ * chunker stamped into the payload, so a collection can be attributed back to
+ * sources even when the manifest that recorded them is gone.
+ */
+export interface StoredRow {
+  /** The chunk id this tool wrote, or the adapter's own id for a foreign row. */
+  id: string;
+  /**
+   * Set when the adapter stores rows under an id of its own shape: qdrant
+   * accepts only integers or UUIDs, so it remembers the point id here and
+   * `deleteNativeIds` deletes by it. An id that came out of the collection goes
+   * back into it unchanged, never re-derived from a string.
+   */
+  nativeId?: string | number;
+  sourcePath?: string;
+}
+
 export interface VectorDB {
   readonly name: string;
   ensureCollection(name: string, dim: number): Promise<void>;
@@ -19,6 +37,18 @@ export interface VectorDB {
     collection: string,
     rows: ReadonlyArray<{ id: string; meta: Record<string, unknown> }>,
   ): Promise<void>;
+  /**
+   * Every row the collection holds, id plus the source path its metadata names.
+   * Used to find rows no manifest entry claims (`--prune-orphans`) after a
+   * manifest was lost, which no id list in `.auto-embed/` can reach. Adapters
+   * that cannot enumerate rows omit it, and the option then refuses.
+   */
+  scan?(collection: string): Promise<readonly StoredRow[]>;
+  /**
+   * Delete rows a `scan` reported under an adapter-native id. Required whenever
+   * `scan` may set `nativeId`; the caller never re-derives an id from a string.
+   */
+  deleteNativeIds?(collection: string, ids: ReadonlyArray<string | number>): Promise<void>;
   /** Optional lifecycle hook for adapters that spawn a subprocess (chroma local). */
   close?(): Promise<void>;
 }

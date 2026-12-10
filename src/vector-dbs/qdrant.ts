@@ -1,6 +1,6 @@
 import { AutoEmbedError, ExitCode } from "../errors.js";
 import { Embedded } from "../embed/engine.js";
-import { CollectionInfo, VectorDB } from "./types.js";
+import { CollectionInfo, StoredRow, VectorDB } from "./types.js";
 
 interface QdrantArgs {
   url: string;
@@ -34,6 +34,18 @@ interface QdrantClientLike {
     name: string,
     body: { wait?: boolean; payload: Record<string, unknown>; points: Array<string | number> },
   ): Promise<unknown>;
+  scroll(
+    name: string,
+    body: {
+      limit?: number;
+      offset?: string | number | null;
+      with_payload?: boolean;
+      with_vector?: boolean;
+    },
+  ): Promise<{
+    points?: Array<{ id: string | number; payload?: Record<string, unknown> | null }>;
+    next_page_offset?: string | number | null;
+  }>;
 }
 
 interface QdrantCtor {
@@ -41,6 +53,9 @@ interface QdrantCtor {
 }
 
 const UPSERT_BATCH = 200;
+
+/** Points fetched per scroll when enumerating a collection. */
+const SCAN_PAGE = 512;
 
 function sanitizePayload(meta: Record<string, unknown>, text: string): Record<string, unknown> {
   return { ...meta, _text: text };
@@ -172,6 +187,68 @@ class QdrantAdapter implements VectorDB {
     } catch (err) {
       throw new AutoEmbedError(
         `qdrant: metadata update failed: ${(err as Error).message}`,
+        ExitCode.VectorDb,
+      );
+    }
+  }
+
+  async scan(collection: string): Promise<readonly StoredRow[]> {
+    const c = await this.client();
+    const rows: StoredRow[] = [];
+    let offset: string | number | null = null;
+    try {
+      for (;;) {
+        const page = await c.scroll(collection, {
+          limit: SCAN_PAGE,
+          offset,
+          with_payload: true,
+          with_vector: false,
+        });
+        for (const point of page.points ?? []) {
+          // Point ids are UUIDs derived from chunk ids; the original id is in
+          // the payload so pruning still speaks the manifest's language.
+          const payload = point.payload ?? {};
+          const sourcePath =
+            typeof payload.sourcePath === "string" ? payload.sourcePath : undefined;
+          // Our own points record their chunk id in the payload. A foreign row
+          // has none, so it is reported by the point id qdrant actually stored —
+          // carried in `nativeId` because that id is not a chunk id and must not
+          // be re-derived from a string on the way back.
+          if (typeof payload._chunkId === "string") {
+            rows.push({ id: payload._chunkId, sourcePath });
+          } else {
+            rows.push({ id: String(point.id), nativeId: point.id, sourcePath });
+          }
+        }
+        offset = page.next_page_offset ?? null;
+        if (offset === null) break;
+      }
+    } catch (err) {
+      const msg = (err as Error).message ?? "";
+      if (/not found|404/i.test(msg)) return [];
+      throw new AutoEmbedError(
+        `qdrant: failed to scan "${collection}": ${msg}`,
+        ExitCode.VectorDb,
+      );
+    }
+    return rows;
+  }
+
+  async deleteNativeIds(
+    collection: string,
+    ids: ReadonlyArray<string | number>,
+  ): Promise<void> {
+    if (ids.length === 0) return;
+    const c = await this.client();
+    try {
+      // These are the point ids qdrant itself returned from a scroll; deleting
+      // by them is the only way to reach a row this tool did not write.
+      await c.delete(collection, { wait: true, points: [...ids] });
+    } catch (err) {
+      const msg = (err as Error).message ?? "";
+      if (/not found|404/i.test(msg)) return;
+      throw new AutoEmbedError(
+        `qdrant: delete failed: ${msg}`,
         ExitCode.VectorDb,
       );
     }

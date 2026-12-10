@@ -1,7 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { Embedded } from "../../src/embed/engine.js";
 
-function makeFake(opts: { getCollection?: unknown; getThrows?: Error } = {}) {
+function makeFake(
+  opts: { getCollection?: unknown; getThrows?: Error; scrollPages?: unknown[] } = {},
+) {
+  const pages = [...(opts.scrollPages ?? [])];
   const client = {
     createCollection: vi.fn(async () => true),
     getCollection: opts.getThrows
@@ -11,6 +14,8 @@ function makeFake(opts: { getCollection?: unknown; getThrows?: Error } = {}) {
       : vi.fn(async () => opts.getCollection ?? { config: { params: { vectors: { size: 0 } } } }),
     upsert: vi.fn(async () => ({ status: "ok" })),
     delete: vi.fn(async () => ({ status: "ok" })),
+    setPayload: vi.fn(async () => ({ status: "ok" })),
+    scroll: vi.fn(async () => pages.shift() ?? { points: [], next_page_offset: null }),
   };
   return client;
 }
@@ -129,5 +134,92 @@ describe("qdrant adapter", () => {
   it("refuses to construct without URL", async () => {
     const { createQdrantAdapter } = await import("../../src/vector-dbs/qdrant.js");
     expect(() => createQdrantAdapter({ url: "" })).toThrow(/URL is required/);
+  });
+});
+
+describe("qdrant scan", () => {
+  it("returns chunk ids with their source paths and pages to the end", async () => {
+    const fake = makeFake({
+      scrollPages: [
+        {
+          points: [
+            { id: "derived-uuid", payload: { _chunkId: "aaaaaaaaaaaaaaaa", sourcePath: "a.md" } },
+          ],
+          next_page_offset: "cursor",
+        },
+        { points: [{ id: "other-uuid", payload: { _chunkId: "bbbbbbbbbbbbbbbb" } }], next_page_offset: null },
+      ],
+    });
+    mockQdrant(fake);
+    const { createQdrantAdapter } = await import("../../src/vector-dbs/qdrant.js");
+    const db = createQdrantAdapter({ url: "http://localhost:6333" });
+
+    const rows = await db.scan!("c");
+
+    expect(rows).toEqual([
+      { id: "aaaaaaaaaaaaaaaa", sourcePath: "a.md" },
+      { id: "bbbbbbbbbbbbbbbb", sourcePath: undefined },
+    ]);
+    expect(fake.scroll).toHaveBeenCalledTimes(2);
+  });
+
+  it("carries the native point id of a row this tool did not write", async () => {
+    const uuid = "3f2a1b4c-5d6e-7f80-9a0b-1c2d3e4f5061";
+    const fake = makeFake({
+      scrollPages: [
+        {
+          points: [
+            { id: uuid, payload: { _text: "foreign uuid row" } },
+            { id: 42, payload: { _text: "foreign integer row" } },
+          ],
+          next_page_offset: null,
+        },
+      ],
+    });
+    mockQdrant(fake);
+    const { createQdrantAdapter } = await import("../../src/vector-dbs/qdrant.js");
+    const db = createQdrantAdapter({ url: "http://localhost:6333" });
+
+    const rows = await db.scan!("c");
+
+    expect(rows).toEqual([
+      { id: uuid, nativeId: uuid, sourcePath: undefined },
+      { id: "42", nativeId: 42, sourcePath: undefined },
+    ]);
+
+    // Both native shapes go back to qdrant unchanged, so the delete targets the
+    // point that was scanned — not a UUID derived from its string form.
+    await db.deleteNativeIds!("c", rows.map((row) => row.nativeId!));
+    const calls = fake.delete.mock.calls as unknown as Array<
+      [string, { points: Array<string | number> }]
+    >;
+    expect(calls[0]![1].points).toEqual([uuid, 42]);
+  });
+
+  it("keeps a chunk-id row deletable through the ordinary chunk-id path", async () => {
+    const fake = makeFake({
+      scrollPages: [
+        {
+          points: [
+            { id: "derived-uuid", payload: { _chunkId: "aaaaaaaaaaaaaaaa", sourcePath: "a.md" } },
+          ],
+          next_page_offset: null,
+        },
+      ],
+    });
+    mockQdrant(fake);
+    const { createQdrantAdapter } = await import("../../src/vector-dbs/qdrant.js");
+    const db = createQdrantAdapter({ url: "http://localhost:6333" });
+
+    const rows = await db.scan!("c");
+    expect(rows).toEqual([{ id: "aaaaaaaaaaaaaaaa", sourcePath: "a.md" }]);
+
+    await db.deleteByIds("c", ["aaaaaaaaaaaaaaaa"]);
+    const calls = fake.delete.mock.calls as unknown as Array<
+      [string, { points: Array<string | number> }]
+    >;
+    expect(calls[0]![1].points).toEqual([
+      "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+    ]);
   });
 });

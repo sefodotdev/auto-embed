@@ -42,14 +42,38 @@ changed), **unchanged** (hash, plan, model, dimensions and chunk IDs all match �
 zero provider calls). Stale chunk IDs of a source that is still present are
 deleted after its replacement upserts land, with or without `--prune`. A source in
 the manifest that this run did not visit is **missing**: without `--prune` it is
-reported and its vectors are kept.
+reported and its vectors are kept, and `--prune` only deletes it when this run's
+inputs cover it (see [Prune](#prune)).
 
 ## Prune
 
-`--prune` reconciles the **whole collection** against this run's inputs. Syncing a
-subset deletes every source in the collection that the subset does not cover:
-`sync ./docs/api --collection handbook --prune` removes `docs/guides/*` too. Name
-the complete set of inputs, or omit `--prune`.
+`--prune` deletes the vectors of a source the manifest still records that this run
+no longer finds — a document you deleted, or a directory that emptied. It is
+bounded by what the run actually named: **a missing source outside this run's
+inputs is never deleted**, because the run says nothing about it. So syncing a
+subset is safe:
+
+```bash
+# Deletes only docs/api sources that vanished; docs/guides/* is untouched.
+auto-embed sync ./docs/api --collection handbook --prune
+```
+
+A missing source counts as covered when its path lies inside a directory or a
+glob's static prefix given on the command line. If **any** missing source is not
+covered, the whole run is refused (exit `1`) before it embeds anything, naming up
+to three uncovered paths — a partial path can no longer be mistaken for "the rest
+of the collection is gone". Name the directories that hold them, add the missing
+sources to the run, or pass `--prune-all`.
+
+`--prune-all` is the explicit opt-in for the older, whole-collection meaning:
+every source the manifest records but this run does not visit is reconciled,
+whether the inputs cover it or not. It implies `--prune`. Use it when you mean
+"the collection should hold exactly what this run passes", for example to retire
+`docs/guides/*` by syncing only `./docs/api`:
+
+```bash
+auto-embed sync ./docs/api --collection handbook --prune --prune-all
+```
 
 - Deletes exactly the chunk IDs listed in a missing entry, only after every upsert
   in this run has succeeded. An ID another retained entry also claims is never
@@ -57,10 +81,35 @@ the complete set of inputs, or omit `--prune`.
 - With no manifest at all it refuses to run (exit `1`) instead of treating the
   collection as empty. It also removes the pruned source's lockfile, so re-adding
   the file later re-embeds instead of trusting state whose rows were deleted.
-- A run with no sources may only prune entries inside the directories it named: if
-  **any** missing source lies outside them, the run is refused (exit `1`) rather
-  than deleting a collection a mistyped path does not account for. When every
-  missing source is inside those directories, the prune proceeds.
+
+## Orphaned rows
+
+The manifest is the only list of which rows belong to which source. If you delete
+`.auto-embed/manifests/<…>.manifest.json`, the next sync records only the sources
+it visits; every other row is still in the collection and named by nothing, so
+`--prune` can never reach it. Those rows carry their own `sourcePath` metadata,
+though, which is what `--prune-orphans` uses:
+
+```bash
+auto-embed sync ./docs/api --collection handbook --prune-orphans --dry-run
+auto-embed sync ./docs/api --collection handbook --prune-orphans
+```
+
+It scans the collection, keeps every ID the manifest this run leaves behind claims,
+and deletes the rest, reporting them grouped by the `sourcePath` their metadata
+names. Rows without one are reported as `unattributed rows`. Run it with
+`--dry-run` first: unlike the rest of a dry run, finding orphans reads the
+collection, so this mode needs the vector DB to be reachable.
+
+`--prune-orphans` never deletes a row a manifest entry claims, so it is safe
+alongside `--prune` and needs no `--prune-all`. It reaches only rows the manifest
+cannot attribute: if the collection is shared with another writer, that writer's
+rows are orphans too — reconcile a collection you own.
+
+When every row a source's lockfile names was deleted, that lockfile is removed
+too, so re-adding the source later re-embeds instead of reporting it up to date
+against rows that are gone. A source that still owns claimed rows keeps its
+lockfile even if a stray row of its own was swept.
 
 ## Renames and model changes
 
@@ -83,25 +132,30 @@ the first run over a source re-embeds it and deletes its superseded rows.
 unchanged, missing and would-be-deleted sources, and touches no provider, vector
 database or manifest. It needs no API key.
 
-Two limits. It does not predict the integrity refusal: the preview compares the
-model recorded in the manifest, so a changed model shows as `updated` while the
-real run exits `5`, and a provider- or dimension-only change is not compared at
-all (it previews as `unchanged`). And a
-failed upsert leaves the manifest unchanged but may keep already-committed batches
-in the collection; re-running resumes only while the same sources stay in the run —
-a source dropped from the input set before the retry leaves rows the manifest does
-not list, and `--prune` cannot reach them.
+The preview applies the same per-source checks the real run applies, so it exits
+with the same code the real run would: a changed model, provider or dimensions is
+reported as `Would refuse: …` and exits `5` instead of previewing an `updated`
+source that cannot actually be written. A source whose lockfile is gone previews
+as a re-embedding, because that is what the real run would do.
 
-Deleting a manifest does not delete vectors: the next sync records only that run's
-sources, so the rest become unattributable and `--prune` can never reach them. Drop
-the collection instead, or sync the full input set that first populated it.
+The one remaining gap is a failed upsert: it leaves the manifest unchanged but may
+keep already-committed batches in the collection. Re-running resumes only while the
+same sources stay in the run; a source dropped from the input set before the retry
+leaves rows the manifest does not list. `--prune-orphans` finds and deletes those;
+`--prune` alone cannot reach them.
+
+Deleting a manifest does not delete vectors. The next sync records only that run's
+sources, and the rest become unattributable to `--prune` — use `--prune-orphans`
+to sweep them, or sync the full input set that first populated the collection.
 
 ## Refused instead of guessed
 
 | Situation | Result |
 |---|---|
 | `--prune` with no manifest | exit `1`, hint to sync without `--prune` first |
-| Zero-input prune where any missing source is outside the named inputs | exit `1` |
+| `--prune` whose inputs do not cover every missing source | exit `1`, names the uncovered paths, hints at `--prune-all` |
+| `--prune-orphans` against a DB whose adapter cannot list rows | exit `1`, hint to drop and re-sync |
+| `--dry-run` that would hit a model/provider/dimension change | exit `5`, same message as the real run |
 | No collection name | exit `1`, hint to pass `--collection` |
 | Explicit name illegal for the target DB | exit `1`, before any embedding |
 | Manifest invalid or naming another collection | exit `5`, hint to delete and rebuild |

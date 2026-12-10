@@ -3,7 +3,7 @@ import { Config } from "../config/index.js";
 import { DB_ENV, VectorDbName } from "../config/schema.js";
 import { VectorDB } from "./types.js";
 
-export type { VectorDB, CollectionInfo } from "./types.js";
+export type { VectorDB, CollectionInfo, StoredRow } from "./types.js";
 
 export interface ResolveDbInput {
   db: VectorDbName;
