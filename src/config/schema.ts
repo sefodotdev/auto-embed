@@ -32,7 +32,15 @@ export const MODEL_DIMENSIONS: Record<string, number> = {
   "voyage-3-lite": 512,
   "embed-english-v3.0": 1024,
   "embed-multilingual-v3.0": 1024,
+  // Local (fastembed) models. Dimensions come from fastembed's own
+  // `listSupportedModels()` metadata, not from our docs table — a wrong value
+  // here would silently mismatch the vectors a collection was built with.
   "BAAI/bge-small-en-v1.5": 384,
+  "BAAI/bge-base-en-v1.5": 768,
+  "BAAI/bge-small-en": 384,
+  "BAAI/bge-base-en": 768,
+  "sentence-transformers/all-MiniLM-L6-v2": 384,
+  "intfloat/multilingual-e5-large": 1024,
 };
 
 export const ConfigSchema = z.object({
