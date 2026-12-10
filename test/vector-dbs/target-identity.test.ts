@@ -1,0 +1,83 @@
+import path from "node:path";
+import { describe, expect, it } from "vitest";
+import { createChromaAdapter } from "../../src/vector-dbs/chroma.js";
+import { targetFingerprint } from "../../src/vector-dbs/identity.js";
+import { createPgvectorAdapter } from "../../src/vector-dbs/pgvector.js";
+import { createPineconeAdapter } from "../../src/vector-dbs/pinecone.js";
+import { createQdrantAdapter } from "../../src/vector-dbs/qdrant.js";
+import type { VectorDB } from "../../src/vector-dbs/types.js";
+
+const chroma = (url: string) => createChromaAdapter({ url, autoSpawn: false });
+
+describe("targetIdentity", () => {
+  it("separates two remote servers of the same adapter", () => {
+    expect(chroma("http://chroma-a:8000").targetIdentity?.()).not.toBe(
+      chroma("http://chroma-b:8000").targetIdentity?.(),
+    );
+    expect(chroma("http://chroma-a:8000").targetIdentity?.()).toBe(
+      chroma("http://chroma-a:8000").targetIdentity?.(),
+    );
+  });
+
+  it("separates two local Chroma persist paths by their absolute path", () => {
+    const a = chroma("./chroma-a").targetIdentity?.();
+    const b = chroma("./chroma-b").targetIdentity?.();
+    expect(a).not.toBe(b);
+    expect(a).toBe(`file:${path.resolve("./chroma-a")}`);
+  });
+
+  it("keeps qdrant's api key out of the identity", () => {
+    const db = createQdrantAdapter({ url: "https://qdrant.example.com:6333", apiKey: "secret-key" });
+    const identity = db.targetIdentity?.();
+    expect(identity).toBe("https://qdrant.example.com:6333");
+    expect(identity).not.toContain("secret-key");
+  });
+
+  it("keeps pgvector's credentials out of the identity but keeps host and database", () => {
+    const db = createPgvectorAdapter({ url: "postgres://ada:hunter2@db.internal:5432/vectors" });
+    const identity = db.targetIdentity?.();
+    expect(identity).toBe("postgres://db.internal:5432/vectors");
+    expect(identity).not.toContain("hunter2");
+    expect(identity).not.toContain("ada");
+  });
+
+  it("tells two pgvector databases apart", () => {
+    expect(createPgvectorAdapter({ url: "postgres://db/a" }).targetIdentity?.()).not.toBe(
+      createPgvectorAdapter({ url: "postgres://db/b" }).targetIdentity?.(),
+    );
+  });
+
+  it("fingerprints a Pinecone project without exposing its key", () => {
+    const a = createPineconeAdapter({ apiKey: "pcsk_one" });
+    const b = createPineconeAdapter({ apiKey: "pcsk_two" });
+    expect(a.targetIdentity?.()).not.toBe(b.targetIdentity?.());
+    expect(a.targetIdentity?.()).not.toContain("pcsk_one");
+  });
+});
+
+describe("targetFingerprint", () => {
+  it("is stable, 16 hex, and folds in the adapter name", () => {
+    const db = chroma("http://localhost:8000");
+    expect(targetFingerprint(db)).toMatch(/^[0-9a-f]{16}$/);
+    expect(targetFingerprint(db)).toBe(targetFingerprint(chroma("http://localhost:8000")));
+    // Same identity string under another adapter name is another destination.
+    const impostor: VectorDB = {
+      ...db,
+      name: "chroma-clone",
+      targetIdentity: () => db.targetIdentity!(),
+    };
+    expect(targetFingerprint(impostor)).not.toBe(targetFingerprint(db));
+  });
+
+  it("falls back to the adapter name for an adapter that reports no identity", () => {
+    const plain: VectorDB = {
+      name: "third-party",
+      ensureCollection: async () => {},
+      describeCollection: async () => null,
+      upsert: async () => {},
+      deleteByIds: async () => {},
+    };
+    expect(targetFingerprint(plain)).toMatch(/^[0-9a-f]{16}$/);
+    expect(targetFingerprint(plain)).toBe(targetFingerprint({ ...plain }));
+  });
+});

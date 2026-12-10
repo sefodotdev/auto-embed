@@ -53,6 +53,23 @@ class PgvectorAdapter implements VectorDB {
 
   constructor(private readonly args: PgArgs) {}
 
+  /**
+   * Host, port and database — the server the rows live in. The user and
+   * password are stripped: a lockfile is meant to be committable, and the same
+   * database reached with another role is still the same destination.
+   */
+  targetIdentity(): string {
+    try {
+      const u = new URL(this.args.url);
+      const port = u.port || "5432";
+      return `postgres://${u.hostname}:${port}${u.pathname}`;
+    } catch {
+      // A `host=… dbname=…` DSN has no URL form: keep the addressing half and
+      // drop anything that looks like a password.
+      return this.args.url.replace(/\bpassword\s*=\s*\S+/gi, "password=***");
+    }
+  }
+
   private async client(): Promise<PgClientLike> {
     if (this.clientPromise) return this.clientPromise;
     this.clientPromise = (async () => {

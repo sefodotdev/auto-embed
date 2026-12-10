@@ -1,6 +1,7 @@
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { z } from "zod";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   diffChunks,
@@ -29,7 +30,7 @@ afterEach(async () => {
 
 function fakeLock(overrides: Partial<Lockfile> = {}): Lockfile {
   return {
-    version: 1,
+    version: 2,
     sourcePath: path.join(tmp, "input.txt"),
     sourceHash: "a".repeat(64),
     chunkerVersion: "1",
@@ -38,6 +39,7 @@ function fakeLock(overrides: Partial<Lockfile> = {}): Lockfile {
     dimensions: 1536,
     collection: "test",
     vectorDb: "chroma",
+    target: "c".repeat(16),
     planHash: "b".repeat(64),
     chunks: [
       { id: "0123456789abcdef", meta: {} },
@@ -184,6 +186,90 @@ describe("read/write lockfile", () => {
     await fsp.mkdir(path.dirname(lockPath), { recursive: true });
     await fsp.writeFile(lockPath, JSON.stringify({ ...lock, dimensions: -1 }));
     await expect(readLockfile(lock.sourcePath, tmp)).rejects.toThrow(/invalid/);
+  });
+});
+
+/**
+ * The version 1 reader, copied verbatim from `src/lockfile.ts` at 4db0646 (the
+ * 2.0.0 release). Kept here as a literal rather than read from git so the test
+ * runs in a shallow checkout and from the published tarball: what it proves is
+ * that the *shipped* v1 schema refuses a v2 lockfile instead of stripping the
+ * fields it does not know, which is the SEF-18 downgrade hazard.
+ */
+const ShippedV1Schema = z.object({
+  version: z.literal(1),
+  sourcePath: z.string(),
+  sourceHash: z.string().length(64),
+  chunkerVersion: z.string(),
+  embeddingProvider: z.string(),
+  embeddingModel: z.string(),
+  dimensions: z.number().int().positive(),
+  collection: z.string(),
+  vectorDb: z.string(),
+  planHash: z.string().length(64),
+  chunks: z.array(
+    z.object({
+      id: z.string().length(16),
+      meta: z.record(z.unknown()),
+    }),
+  ),
+  pending: z.array(z.string().length(16)).optional(),
+  timestamp: z.string().datetime(),
+});
+
+describe("lockfile version contract", () => {
+  it("refuses a v2 lockfile through the shipped v1 schema instead of dropping pending", () => {
+    // The 4db0646 failure: a v6 build parsed a v7 lock, Zod stripped `pending`,
+    // and the replacement intent vanished. A v2 file must not parse at all.
+    const v2 = {
+      ...fakeLock(),
+      pending: ["0123456789abcdef"],
+      pendingRefresh: ["fedcba9876543210"],
+    };
+    expect(ShippedV1Schema.safeParse(v2).success).toBe(false);
+    // The property that made the v1 schema lossy: it strips `pending` outright
+    // when the version happens to match, which is why the version had to move.
+    const smuggledIntoV1 = ShippedV1Schema.safeParse({ ...v2, version: 1 });
+    expect(smuggledIntoV1.success).toBe(true);
+    expect(smuggledIntoV1.success && "pendingRefresh" in smuggledIntoV1.data).toBe(false);
+  });
+
+  it("migrates a v1 lockfile in memory and keeps its pending intent", async () => {
+    const source = path.join(tmp, "input.txt");
+    const v1 = {
+      version: 1,
+      sourcePath: source,
+      sourceHash: "a".repeat(64),
+      chunkerVersion: "7",
+      embeddingProvider: "openai",
+      embeddingModel: "text-embedding-3-small",
+      dimensions: 1536,
+      collection: "test",
+      vectorDb: "chroma",
+      planHash: "b".repeat(64),
+      chunks: [{ id: "0123456789abcdef", meta: {} }],
+      pending: ["fedcba9876543210"],
+      timestamp: "2026-01-01T00:00:00.000Z",
+    };
+    const lockPath = lockfilePathFor(source, tmp);
+    await fsp.mkdir(path.dirname(lockPath), { recursive: true });
+    await fsp.writeFile(lockPath, JSON.stringify(v1));
+
+    const read = await readLockfile(source, tmp);
+    expect(read?.version).toBe(2);
+    expect(read?.pending).toEqual(["fedcba9876543210"]);
+    expect(read?.pendingRefresh).toEqual([]);
+    // No destination was recorded, so none is invented: absent means unknown.
+    expect(read?.target).toBeUndefined();
+  });
+
+  it("refuses a lockfile version this build does not understand", async () => {
+    const source = path.join(tmp, "input.txt");
+    const lockPath = lockfilePathFor(source, tmp);
+    await fsp.mkdir(path.dirname(lockPath), { recursive: true });
+    await fsp.writeFile(lockPath, JSON.stringify({ ...fakeLock(), version: 3 }));
+
+    await expect(readLockfile(source, tmp)).rejects.toThrow(/schema version 3.*version 2/);
   });
 });
 

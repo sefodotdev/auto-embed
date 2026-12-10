@@ -15,6 +15,7 @@ import { parseSource } from "../parsers/index.js";
 import { heuristicPlan } from "../plan/heuristic.js";
 import { EmbedPlan, hashPlan, SplitterName } from "../plan/schema.js";
 import { resolveProvider } from "../providers/index.js";
+import { targetFingerprint } from "../vector-dbs/identity.js";
 import { resolveVectorDb, VectorDB } from "../vector-dbs/index.js";
 import {
   diffChunks,
@@ -26,6 +27,7 @@ import {
   writeLockfile,
 } from "../lockfile.js";
 import { embedChunkStream, Embedded } from "./engine.js";
+import { acquireRunLock, RunLock } from "./run-lock.js";
 
 export interface PipelineInput {
   file: string;
@@ -93,7 +95,29 @@ interface PipelineChunk {
   tokens?: number;
 }
 
+/**
+ * One run per source. Two runs of the same source interleave their lockfile
+ * writes and deletes through `pending`, and neither can see the other's plan —
+ * run 1 can delete a row run 2 just wrote — so the source is leased for the
+ * whole run rather than made safe per step. See `run-lock.ts`.
+ */
 export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome> {
+  const lock = await acquireRunLock(input.file, {
+    onWait: (waitedMs) =>
+      log.info(
+        pc.dim(
+          `${pathLabel(input.file)} is being embedded by another run; waiting for it (${Math.max(1, Math.round(waitedMs / 1000))}s so far)…`,
+        ),
+      ),
+  });
+  try {
+    return await runPipelineLocked(input, lock);
+  } finally {
+    await lock.release();
+  }
+}
+
+async function runPipelineLocked(input: PipelineInput, runLock: RunLock): Promise<PipelineOutcome> {
   const env = input.env ?? process.env;
   const start = Date.now();
 
@@ -135,6 +159,17 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
   });
   const dim = await provider.dimensions(plan.embeddingModel);
 
+  // Resolved before the lockfile is read, because *which server* this run writes
+  // to is part of whether a previous lockfile is about this run's target. The
+  // adapter is constructed only: nothing connects or spawns until it is used.
+  const db = await resolveVectorDb({
+    db: input.resolved.db,
+    config: input.config,
+    env,
+    local: input.local,
+  });
+  const target = targetFingerprint(db);
+
   const lock = await readLockfile(input.file);
   // A pre-upgrade install named its lockfile from the absolute path, so the
   // current name is a miss. Reading the legacy file makes its chunk IDs the
@@ -161,6 +196,11 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
       // nothing there. The lock's recorded DB is the target identity this run
       // has to match — `sameTarget` below compares the same thing.
       previous.vectorDb === input.resolved.db &&
+      // The adapter name alone would call a run pointed at another server of the
+      // same kind — same adapter, same collection name — up to date and write
+      // nothing there. `target` is that server's fingerprint; a lockfile from
+      // before it was recorded has none, and unknown never matches.
+      previous.target === target &&
       previous.sourceHash === sourceHash &&
       previous.planHash === planHash &&
       previous.chunks.length === chunks.length &&
@@ -169,6 +209,10 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
       // A pending replacement means a row may be missing from the collection:
       // this run has to replace it, never report the source as unchanged.
       (previous.pending?.length ?? 0) === 0 &&
+      // A pending refresh means a row's stored payload may already be the new
+      // one while this lockfile still records the old: the run that wrote it did
+      // not finish, so its intent has to be carried out, never blessed.
+      (previous.pendingRefresh?.length ?? 0) === 0 &&
       // Metadata is part of what a run rewrites, so a changed payload is not
       // "up to date" even when every ID survived.
       chunks.every((c) => sameMeta(lockedMeta.get(c.id), c.meta))
@@ -198,25 +242,29 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
     }
   }
 
-  const db = await resolveVectorDb({
-    db: input.resolved.db,
-    config: input.config,
-    env,
-    local: input.local,
-  });
   // A lockfile is keyed by source, not by target: one written for another
-  // collection or vector DB describes rows this run will not touch. Deriving a
-  // wholesale replacement from it would delete a row in the collection this run
-  // targets because a *different* collection's payload lost a key.
+  // collection, vector DB or server describes rows this run will not touch.
+  // Deriving a wholesale replacement from it would delete a row in the
+  // collection this run targets because a *different* collection's payload lost
+  // a key.
   const sameTarget =
     Boolean(previous) &&
     previous!.collection === plan.collection &&
-    previous!.vectorDb === db.name;
+    previous!.vectorDb === db.name &&
+    previous!.target === target;
+  // A version 1 lockfile names its adapter but not the server it wrote to, so
+  // its `target` is undefined and it never satisfies `sameTarget`: this run
+  // re-embeds every chunk rather than trusting a destination it cannot name.
+  // Re-embedding is idempotent; a delete on the wrong server is not.
   // The summary line names the collection, which a DB change leaves alone, so a
   // retarget between vector DBs would otherwise look like an ordinary re-embed.
   if (previous && previous.vectorDb !== db.name) {
     log.info(
       pc.dim(`retargeting ${pathLabel(input.file)} from ${previous.vectorDb} to ${db.name}…`),
+    );
+  } else if (previous?.target && previous.target !== target) {
+    log.info(
+      pc.dim(`retargeting ${pathLabel(input.file)} to a different ${db.name} server…`),
     );
   }
   // A lock written for another target says nothing about this one: none of its
@@ -259,7 +307,23 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
     ? chunks.filter((c) => (lockedMeta.has(c.id) && droppedKeys(c)) || pendingFromLock.has(c.id))
     : [];
   const retiredIds = new Set(retiredMeta.map((c) => c.id));
-  const metaOnly = staleMeta.filter((c) => !retiredIds.has(c.id));
+  // A refresh a previous run wrote down but never confirmed is re-applied here,
+  // even when its metadata already matches the lockfile: the collection may hold
+  // that run's payload while the lockfile records the old one, and only writing
+  // it again — then clearing the intent — makes the two agree, whichever way the
+  // source is restored.
+  const newIdSet = new Set(newIds);
+  const chunkById = new Map(chunks.map((c) => [c.id, c]));
+  const refreshFromLock = sameTarget ? previous?.pendingRefresh ?? [] : [];
+  const refreshQueue = new Map<string, PipelineChunk>();
+  for (const chunk of staleMeta) {
+    if (!retiredIds.has(chunk.id)) refreshQueue.set(chunk.id, chunk);
+  }
+  for (const id of refreshFromLock) {
+    const chunk = newIdSet.has(id) && !retiredIds.has(id) ? chunkById.get(id) : undefined;
+    if (chunk) refreshQueue.set(id, chunk);
+  }
+  const metaOnly = [...refreshQueue.values()];
   const metaOnlyIds = new Set(metaOnly.map((c) => c.id));
   const canRefreshMetadata = typeof db.updateMetadata === "function";
   const toEmbed = input.force || input.captureVectors || retargeted
@@ -296,7 +360,10 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
     await db.ensureCollection(plan.collection, dim);
 
     let job = await loadOrCreateJob(jobSpec, {
-      reset: Boolean(input.force || input.captureVectors),
+      // A retarget resets too: the checkpoint's job key names the adapter and
+      // the collection but not the server, so a checkpoint written before the
+      // destination changed would vouch for rows that exist nowhere on this one.
+      reset: Boolean(input.force || input.captureVectors || retargeted),
     });
     const completed = new Set(job.completedChunkIds);
     // A retired chunk is dropped and re-upserted, so a checkpoint from an earlier
@@ -324,13 +391,21 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
     // replacement intent forward, so a run that dies here does not turn the
     // chunk into a plain addition whose upsert would merge the stale key back in.
     const stillPending = new Set([...pendingFromLock, ...retiredIds]);
-    if (lock && sameTarget && stillPending.size > 0) {
+    // A refresh rewrites a row in place, so an interrupted one leaves the
+    // collection holding metadata no lockfile records. The intent is written
+    // down before the call for the same reason `pending` is: the failure window
+    // is inside `updateMetadata`, and only a record taken before it can describe
+    // it afterwards. Cleared by the final write below, which only a completed
+    // run reaches.
+    const refreshPending = canRefreshMetadata ? metaOnly.map((chunk) => chunk.id) : [];
+    if (lock && sameTarget && (stillPending.size > 0 || refreshPending.length > 0)) {
       await writeLockfile({
         ...lock,
         chunks: lock.chunks.filter((chunk) => !stillPending.has(chunk.id)),
         // Carried forward, not overwritten: an ID a previous run retracted and
         // this plan no longer produces still needs its row deleted.
         pending: [...stillPending],
+        pendingRefresh: refreshPending,
       });
     }
 
@@ -385,9 +460,28 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
     }
     // Chunks a previous run retracted that the current plan no longer produces
     // are deleted: their rows may or may not still exist.
-    const newIdSet = new Set(newIds);
     const orphanedPending = [...pendingFromLock].filter((id) => !newIdSet.has(id));
-    const toDelete = [...diff.removed, ...orphanedPending];
+    // Rows the previous lock retracted are only deleted where that lock is
+    // evidence about *this* destination. A lock written for another collection,
+    // server or adapter says the rows went somewhere else, and one written
+    // before destinations were recorded cannot say at all — deleting on that
+    // strength is how a repointed server loses a row this run never owned.
+    // `--prune-orphans` still finds them, by source path.
+    //
+    // The pre-1.3 absolute-path lockfile is the exception: it is read only when
+    // this source has no current-path lock, so it comes from an older build of
+    // this same install, and its whole purpose is to name the rows an upgrade
+    // replaces.
+    const deletesJustified = sameTarget || Boolean(legacyLock);
+    const superseded = deletesJustified ? diff.removed : [];
+    if (!deletesJustified && diff.removed.length > 0) {
+      log.info(
+        pc.dim(
+          `${pathLabel(input.file)}: the lockfile describes another destination, so ${diff.removed.length} superseded row${diff.removed.length === 1 ? "" : "s"} are left in place (--prune-orphans finds them).`,
+        ),
+      );
+    }
+    const toDelete = [...superseded, ...orphanedPending];
     if (toDelete.length > 0) {
       await db.deleteByIds(plan.collection, toDelete);
       // A checkpoint that still lists a deleted row would let a later run with
@@ -397,7 +491,7 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
     }
 
     const newLock: Lockfile = {
-      version: 1,
+      version: 2,
       sourcePath: input.file,
       sourceHash,
       chunkerVersion: CHUNKER_VERSION,
@@ -406,13 +500,22 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
       dimensions: dim,
       collection: plan.collection,
       vectorDb: db.name,
+      // What this run actually wrote to, so a repointed server is never mistaken
+      // for the one the previous run used.
+      target,
       planHash,
       // Every chunk's stored payload now matches its current metadata, whether it
       // was re-embedded or refreshed in place.
       chunks: chunks.map((c) => ({ id: c.id, meta: c.meta })),
       pending: [],
+      // This run carried out every refresh it recorded above, so the intent no
+      // longer describes an unfinished write.
+      pendingRefresh: [],
       timestamp: new Date().toISOString(),
     };
+    // Publishing is the one thing a run that lost its lease must not do: another
+    // run may already have written a newer state for this source.
+    await runLock.assertHeld();
     const lockfilePath = await writeLockfile(newLock);
     await removeJob(job);
 

@@ -79,6 +79,17 @@ class QdrantAdapter implements VectorDB {
 
   constructor(private readonly args: QdrantArgs) {}
 
+  /** Host and port only: the api key is a credential and is never part of it. */
+  targetIdentity(): string {
+    try {
+      const u = new URL(this.args.url);
+      const port = u.port || (u.protocol === "https:" ? "443" : "6333");
+      return `${u.protocol}//${u.hostname}:${port}`;
+    } catch {
+      return this.args.url;
+    }
+  }
+
   private async client(): Promise<QdrantClientLike> {
     if (this.clientPromise) return this.clientPromise;
     this.clientPromise = (async () => {

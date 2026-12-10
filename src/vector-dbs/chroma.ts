@@ -145,9 +145,20 @@ class ChromaAdapter implements VectorDB {
   private clientPromise: Promise<ChromaClientLike> | null = null;
   private child: ChildProcess | null = null;
   private readonly target: ParsedTarget;
+  private readonly identity: string;
 
   constructor(private readonly args: ChromaArgs) {
     this.target = parseTarget(args.url);
+    // Resolved here, not lazily: a relative persist path means "under the
+    // directory the run started in", and a later cwd must not change what this
+    // adapter claims to have written to.
+    this.identity = this.target.localPath
+      ? `file:${path.resolve(this.target.localPath)}`
+      : `${this.target.ssl ? "https" : "http"}://${this.target.host}:${this.target.port}`;
+  }
+
+  targetIdentity(): string {
+    return this.identity;
   }
 
   private async ensureClient(): Promise<ChromaClientLike> {

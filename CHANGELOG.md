@@ -4,6 +4,37 @@ All notable changes to `@seifkhaled/auto-embed` are documented here. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Added
+
+- **Lockfile schema version 2.** A lockfile now records the destination it wrote
+  to — the adapter plus a fingerprint of the server (host:port, or the persist
+  path for a local Chroma) — a durable `pendingRefresh` intent for metadata
+  rewrites done in place, and refuses a version it does not understand instead of
+  parsing it with a schema that would drop the fields it carries. A version 1
+  lockfile is migrated in memory; its `pending` keeps its meaning, and because it
+  names no server, the first run over it re-embeds the source once rather than
+  trusting a destination it cannot identify.
+- **One run per source.** The pipeline holds an exclusive lease at
+  `.auto-embed/<source id>.run.lock.<n>` for the whole run, so two invocations
+  over one source can no longer interleave: the second waits for the first to
+  publish, then starts from what it published. A lease is reclaimed as soon as
+  its holder's process is gone, and after two hours for a lease left by another
+  machine.
+
+### Fixed
+
+- A repointed vector DB of the same kind with a collection of the same name is no
+  longer mistaken for the previous destination, and rows the old lockfile
+  superseded are no longer deleted on a server this run cannot prove it wrote to.
+- A run that dies after refreshing metadata in place no longer leaves the payload
+  it wrote unrecorded: the intent is written before the refresh, the up-to-date
+  check refuses while it is set, and the next run re-applies it.
+- A downgrade from a lockfile carrying a replacement intent no longer loses that
+  intent: a build that does not understand the version refuses (exit `5`) rather
+  than rewriting the file without it.
+
 ## 2.0.0 — 2026-12-10
 
 A single release makes re-ingestion cheap and deterministic. Chunk identity stops

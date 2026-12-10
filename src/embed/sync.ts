@@ -22,6 +22,7 @@ import {
 import { parseSource } from "../parsers/index.js";
 import { EmbedPlan, hashPlan } from "../plan/schema.js";
 import { estimateCost } from "../util/cost.js";
+import { targetFingerprint } from "../vector-dbs/identity.js";
 import { resolveVectorDb, VectorDB } from "../vector-dbs/index.js";
 import { lockfileIntegrityCheck, runPipeline } from "./pipeline.js";
 
@@ -210,6 +211,9 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
         sourcePath,
         known,
         resolved: input.resolved,
+        config: input.config,
+        env: input.env,
+        local: input.local,
         baseDir,
         force: input.force,
       });
@@ -505,10 +509,13 @@ async function previewSource(args: {
   sourcePath: string;
   known: Map<string, ManifestSource>;
   resolved: SyncInput["resolved"];
+  config: Config;
+  env?: NodeJS.ProcessEnv;
+  local?: boolean;
   baseDir: string;
   force?: boolean;
 }): Promise<{ result: SyncSourceResult; chunkIds: string[] }> {
-  const { file, plan, sourcePath, known, resolved, baseDir, force } = args;
+  const { file, plan, sourcePath, known, resolved, config, env, local, baseDir, force } = args;
   await primeTokenizer();
   const source = await parseSource(file);
   const ids: string[] = [];
@@ -527,8 +534,22 @@ async function previewSource(args: {
   const lock = await readLockfile(file, baseDir);
   const legacyLock = lock ? null : await readLegacyLockfile(file, baseDir);
   const previous = lock ?? legacyLock;
+  // The real run resolves its adapter before reading the lockfile, because the
+  // destination's fingerprint is part of what makes a lockfile describe this
+  // run's target. Constructing it here touches nothing, and it is what lets the
+  // preview report a repointed server as `updated` instead of `unchanged`.
+  const db = await resolveVectorDb({
+    db: resolved.db,
+    config,
+    env: env ?? process.env,
+    local,
+  });
+  const target = targetFingerprint(db);
   const retarget = Boolean(
-    previous && (previous.collection !== plan.collection || previous.vectorDb !== resolved.db),
+    previous &&
+      (previous.collection !== plan.collection ||
+        previous.vectorDb !== resolved.db ||
+        previous.target !== target),
   );
   const forced = Boolean(force || retarget);
 
@@ -591,7 +612,11 @@ async function previewSource(args: {
     previous.sourceHash === sourceHash &&
     previous.planHash === planHash &&
     kept === ids.length &&
-    kept === previous.chunks.length;
+    kept === previous.chunks.length &&
+    // The real run refuses its up-to-date path while either intent is recorded:
+    // a replacement may be missing a row and a refresh may already have landed.
+    (previous.pending?.length ?? 0) === 0 &&
+    (previous.pendingRefresh?.length ?? 0) === 0;
   if (unchanged) reused = tokens.reduce((sum, count) => sum + count, 0);
   return {
     chunkIds: ids,
