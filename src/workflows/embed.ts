@@ -78,7 +78,7 @@ export async function runEmbedWorkflow(
   });
 }
 
-async function withInterruptSignal<T>(run: (signal: AbortSignal) => Promise<T>): Promise<T> {
+export async function withInterruptSignal<T>(run: (signal: AbortSignal) => Promise<T>): Promise<T> {
   const controller = new AbortController();
   let interrupted = false;
   const onInterrupt = () => {
@@ -142,7 +142,9 @@ async function runWithVectorExport(
   }
 }
 
-function applyLocalShortcut(opts: EmbedWorkflowOptions): EmbedWorkflowOptions {
+export function applyLocalShortcut<
+  T extends Pick<EmbedWorkflowOptions, "local" | "provider" | "db">,
+>(opts: T): T {
   if (!opts.local) return opts;
   return {
     ...opts,
@@ -151,8 +153,8 @@ function applyLocalShortcut(opts: EmbedWorkflowOptions): EmbedWorkflowOptions {
   };
 }
 
-function resolveDbName(
-  opts: EmbedWorkflowOptions,
+export function resolveDbName(
+  opts: Pick<EmbedWorkflowOptions, "db">,
   cfg: Awaited<ReturnType<typeof loadConfig>>,
 ): VectorDbName {
   const db: VectorDbName =
@@ -241,8 +243,8 @@ function mergeOverrides(
   };
 }
 
-function resolveModelFromConfig(
-  opts: EmbedWorkflowOptions,
+export function resolveModelFromConfig(
+  opts: Pick<EmbedWorkflowOptions, "provider" | "model">,
   cfg: Awaited<ReturnType<typeof loadConfig>>,
 ): { provider: EmbeddingProviderName; model: string } {
   const provider: EmbeddingProviderName =
@@ -461,7 +463,7 @@ function formatPair(key: string, value: unknown): string {
   return `${key}=${value}`;
 }
 
-function parseMetadata(raw: string): Record<string, string> {
+export function parseMetadata(raw: string): Record<string, string> {
   const out: Record<string, string> = {};
   for (const pair of raw.split(",")) {
     const eq = pair.indexOf("=");
