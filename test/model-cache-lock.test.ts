@@ -558,6 +558,48 @@ describe("model cache lock", () => {
     expect(settled).toBe(2);
   });
 
+  it("does not enter behind a newcomer that took the emptied directory during an override", async () => {
+    // The override was justified against a wedged lease. Between that decision
+    // and our claim the wedged holder exits and a fresh initializer takes the
+    // number in the emptied directory, so the lease the override was aimed at is
+    // gone and the newcomer has not earned an override of its own.
+    const wedged = await writeLease(1, {
+      pid: process.pid,
+      host: os.hostname(),
+      token: "wedged",
+      startedAt: new Date(Date.now() - 60_000).toISOString(),
+    });
+
+    const realOpen = fsp.open;
+    let swapped = false;
+    const spy = vi.spyOn(fsp, "open").mockImplementation(async (...args: any[]) => {
+      if (!swapped && args[1] === "wx" && String(args[0]).endsWith(`${paths().leasePrefix}2`)) {
+        swapped = true;
+        await fsp.rm(wedged, { force: true });
+        await writeLease(1, { pid: process.pid, host: os.hostname(), token: "FRESH" });
+      }
+      return (realOpen as any)(...args);
+    });
+
+    let entered = false;
+    const pending = acquireModelCacheLock(cacheDir, KEY, { pollMs: 5, waitMs: 1_000 }).then((lock) => {
+      entered = true;
+      return lock;
+    });
+    // The override lands at ~1 s; the newcomer is seconds from its own ceiling.
+    await new Promise((resolve) => setTimeout(resolve, 1_400));
+    const enteredEarly = entered;
+    // The newcomer finishes; the waiter may now proceed.
+    await fsp.rm(path.join(paths().lockDir, `${paths().leasePrefix}1`), { force: true });
+    const lock = await pending;
+    spy.mockRestore();
+
+    expect(swapped).toBe(true);
+    expect(enteredEarly).toBe(false);
+    await lock.release();
+    expect(await leaseFiles()).toEqual([]);
+  });
+
   it("does not strand the lease it just claimed when the re-read fails", async () => {
     // The claim creates <lease.N> carrying our own pid, which stays live for as
     // long as this process runs. If the post-claim re-read throws without

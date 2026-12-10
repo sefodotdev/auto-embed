@@ -432,9 +432,41 @@ export async function acquireModelCacheLock(
       );
       try {
         if (await claimEpoch(lockDir, prefix, epoch, holder)) {
-          myEpoch = epoch;
-          overrode = true;
-          break;
+          // Deciding to override and taking the number are two steps, and the
+          // holder can release in between: a fresh initializer then claims a
+          // lower number in the emptied directory, and we would enter behind a
+          // holder whose tenure was never judged. Keeping the epoch needs the
+          // lease we decided against to still be the only other live one.
+          let listed: Lease[];
+          try {
+            listed = await listLeases(lockDir, prefix);
+          } catch (err) {
+            await removeOwnLease(lockDir, prefix, epoch, holder);
+            const code = (err as NodeJS.ErrnoException).code ?? "";
+            if (!UNWRITABLE_CACHE_CODES.has(code)) throw err;
+            log.debug(`model cache ${cacheDir} is not readable (${code}); continuing without the lock`);
+            return NO_LOCK;
+          }
+          // Our write can land in an unlinked inode here too, so only our token
+          // at `epoch` proves the file there is ours; one a rival owns stays.
+          if (listed.find((lease) => lease.epoch === epoch)?.holder?.token !== holder.token) {
+            await sleep(pollMs);
+            continue;
+          }
+          const newcomer = listed.some(
+            (lease) =>
+              lease.epoch !== epoch &&
+              leaseIsLive(lease, Date.now()) &&
+              lease.holder?.token !== head.holder?.token,
+          );
+          if (!newcomer) {
+            myEpoch = epoch;
+            overrode = true;
+            break;
+          }
+          await removeOwnLease(lockDir, prefix, epoch, holder);
+          await sleep(pollMs);
+          continue;
         }
       } catch (err) {
         const code = (err as NodeJS.ErrnoException).code ?? "";
