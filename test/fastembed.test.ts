@@ -1,3 +1,4 @@
+import path from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AutoEmbedError, ExitCode } from "../src/errors.js";
 
@@ -17,7 +18,11 @@ vi.mock("fastembed", () => ({
   FlagEmbedding: { init },
 }));
 
-import { fastembedProvider, resolveEmbeddingModel } from "../src/providers/fastembed.js";
+import {
+  fastembedProvider,
+  resolveEmbeddingModel,
+  resolveModelCacheDir,
+} from "../src/providers/fastembed.js";
 
 beforeEach(() => {
   init.mockReset();
@@ -70,7 +75,11 @@ describe("fastembed local provider", () => {
   it("initializes fastembed with the resolved enum value and returns vectors", async () => {
     init.mockResolvedValue({ embed: () => singleBatch() });
     const result = await fastembedProvider.embed(["hello"]);
-    expect(init).toHaveBeenCalledWith({ model: "fast-bge-small-en-v1.5", maxLength: 512 });
+    expect(init).toHaveBeenCalledWith({
+      model: "fast-bge-small-en-v1.5",
+      maxLength: 512,
+      cacheDir: resolveModelCacheDir(),
+    });
     expect(result.vectors).toEqual([[0.1, 0.2, 0.3]]);
   });
 
@@ -100,5 +109,41 @@ describe("fastembed local provider", () => {
       fastembedProvider.embed(["second"], { model: "BAAI/bge-small-en" }),
     ).resolves.toBeDefined();
     expect(init).toHaveBeenCalledTimes(2);
+  });
+
+  it("registers dimensions for every local model the provider documents", () => {
+    expect(fastembedProvider.dimensions("BAAI/bge-small-en-v1.5")).toBe(384);
+    expect(fastembedProvider.dimensions("BAAI/bge-base-en-v1.5")).toBe(768);
+    expect(fastembedProvider.dimensions("BAAI/bge-small-en")).toBe(384);
+    expect(fastembedProvider.dimensions("BAAI/bge-base-en")).toBe(768);
+    expect(fastembedProvider.dimensions("sentence-transformers/all-MiniLM-L6-v2")).toBe(384);
+    expect(fastembedProvider.dimensions("intfloat/multilingual-e5-large")).toBe(1024);
+  });
+});
+
+describe("local model cache directory", () => {
+  it("defaults to a user-level XDG cache instead of the working directory", () => {
+    expect(resolveModelCacheDir({ XDG_CACHE_HOME: "/var/cache/user" })).toBe(
+      path.join(path.resolve("/var/cache/user"), "auto-embed"),
+    );
+  });
+
+  it("honours HF_HOME for people who already manage Hugging Face models", () => {
+    expect(resolveModelCacheDir({ HF_HOME: "/models/huggingface" })).toBe(
+      path.join(path.resolve("/models/huggingface"), "auto-embed"),
+    );
+  });
+
+  it("lets a project pin its own cache, resolving relative paths against the cwd", () => {
+    expect(
+      resolveModelCacheDir({
+        AUTO_EMBED_CACHE_DIR: ".cache/model",
+        HF_HOME: "/models/huggingface",
+        XDG_CACHE_HOME: "/var/cache/user",
+      }),
+    ).toBe(path.resolve(".cache/model"));
+    expect(resolveModelCacheDir({ AUTO_EMBED_CACHE_DIR: "/srv/pinned" })).toBe(
+      path.resolve("/srv/pinned"),
+    );
   });
 });

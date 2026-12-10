@@ -1,3 +1,5 @@
+import os from "node:os";
+import path from "node:path";
 import { AutoEmbedError, ExitCode } from "../errors.js";
 import { MODEL_DIMENSIONS } from "../config/schema.js";
 import { EmbedResult, EmbeddingProvider } from "./types.js";
@@ -7,8 +9,32 @@ interface FlagEmbeddingInstance {
 }
 
 interface FastembedModule {
-  FlagEmbedding: { init(opts: { model: string; maxLength?: number }): Promise<FlagEmbeddingInstance> };
+  FlagEmbedding: {
+    init(opts: { model: string; maxLength?: number; cacheDir?: string }): Promise<FlagEmbeddingInstance>;
+  };
   EmbeddingModel: Record<string, string>;
+}
+
+/** Explicit override so a project can pin its own cache directory. */
+export const CACHE_DIR_ENV = "AUTO_EMBED_CACHE_DIR";
+
+/**
+ * Resolve the one cache directory the local provider downloads into.
+ *
+ * Without an override this is a user-level cache shared by every working
+ * directory: `$XDG_CACHE_HOME/auto-embed` (or `~/.cache/auto-embed`). When the
+ * user already manages Hugging Face models via `HF_HOME`, weights go under
+ * `$HF_HOME/auto-embed` so that setup keeps working. `AUTO_EMBED_CACHE_DIR`
+ * wins over both and accepts a relative path (resolved against the working
+ * directory) for projects that want the cache checked in or kept local.
+ */
+export function resolveModelCacheDir(env: NodeJS.ProcessEnv = process.env): string {
+  const explicit = env[CACHE_DIR_ENV]?.trim();
+  if (explicit) return path.resolve(explicit);
+  const hfHome = env.HF_HOME?.trim();
+  if (hfHome) return path.join(path.resolve(hfHome), "auto-embed");
+  const cacheHome = env.XDG_CACHE_HOME?.trim() || path.join(os.homedir(), ".cache");
+  return path.join(path.resolve(cacheHome), "auto-embed");
 }
 
 /** Map our canonical model names to fastembed's EmbeddingModel enum values. */
@@ -67,7 +93,7 @@ export function localModelError(modelName: string, err: unknown): AutoEmbedError
     ExitCode.ProviderApi,
     "The model weights are downloaded from the Hugging Face hub on first use. " +
       "Check your network or point HF_ENDPOINT at a reachable mirror, then retry. " +
-      "Cached weights live in ./local_cache.",
+      `Cached weights live in ${resolveModelCacheDir()} (set ${CACHE_DIR_ENV} to override).`,
   );
 }
 
@@ -89,7 +115,11 @@ async function getModel(modelName: string): Promise<FlagEmbeddingInstance> {
     }
     const enumValue = resolveEmbeddingModel(modelName, mod.EmbeddingModel);
     try {
-      return await mod.FlagEmbedding.init({ model: enumValue, maxLength: 512 });
+      return await mod.FlagEmbedding.init({
+        model: enumValue,
+        maxLength: 512,
+        cacheDir: resolveModelCacheDir(),
+      });
     } catch (err) {
       throw localModelError(modelName, err);
     }

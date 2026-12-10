@@ -20,25 +20,41 @@ No API key. Embeddings run on-device via [`fastembed`](https://github.com/qdrant
 | `sentence-transformers/all-MiniLM-L6-v2` | 384 | ~91 MB |
 | `intfloat/multilingual-e5-large` | 1024 | ~2.1 GB |
 
+All six models are registered in `MODEL_DIMENSIONS` and can be selected with
+`--model`. The dimensions above mirror fastembed's own
+`FlagEmbedding.listSupportedModels()` metadata; an unregistered model fails fast
+with `Unknown dimensions for fastembed model "…"` rather than writing vectors of
+the wrong width.
+
 Download sizes are the model files fastembed fetches from the Hugging Face hub
 (plus tokenizer files), measured from the `Qdrant/*` repositories on 2026-12-10.
 
-Only `BAAI/bge-small-en-v1.5` is registered in `MODEL_DIMENSIONS`, so it is the
-only local model the CLI can use today: `--model` with any other local model exits
-`1` with `Unknown dimensions for fastembed model "…"`. Registering another model
-means adding it to `MODEL_DIMENSIONS` in `src/config/schema.ts`.
+## Model cache
 
-The weights are downloaded on first use and cached in `./local_cache` relative to
-the working directory (one directory per model). Subsequent runs from the same
-directory reuse it, but the cache is not shared between working directories: a run
-from a fresh directory downloads again. Set `HF_ENDPOINT` to point fastembed at a
-mirror if `huggingface.co` is unreachable from your network.
+The weights are downloaded on first use into one user-level cache shared by every
+working directory:
+
+- `$XDG_CACHE_HOME/auto-embed` when `XDG_CACHE_HOME` is set, otherwise
+  `~/.cache/auto-embed`.
+- `$HF_HOME/auto-embed` when you already manage Hugging Face models through
+  `HF_HOME`.
+- `AUTO_EMBED_CACHE_DIR` overrides both and is the escape hatch for pinning a
+  directory per project. A relative value resolves against the working directory,
+  so `AUTO_EMBED_CACHE_DIR=.cache/models` keeps the cache beside the project.
+
+fastembed stores each model in its own subdirectory, so the six models coexist in
+one cache. A second run from a different directory reuses the downloaded weights
+instead of downloading again. Set `HF_ENDPOINT` to point fastembed at a mirror if
+`huggingface.co` is unreachable from your network.
 
 ## Config keys
 
 | Path | Env var | Notes |
 |---|---|---|
 | `models.local` | `AUTO_EMBED_MODEL` | switch the local model with `--model` |
+| — | `AUTO_EMBED_CACHE_DIR` | pin the model cache directory (defaults to the user-level XDG cache) |
+| — | `HF_HOME` | used as the cache root when set |
+| — | `HF_ENDPOINT` | download mirror for the Hugging Face hub |
 
 ## Gotchas
 
