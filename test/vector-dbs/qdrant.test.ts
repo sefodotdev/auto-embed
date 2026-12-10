@@ -163,15 +163,14 @@ describe("qdrant scan", () => {
     expect(fake.scroll).toHaveBeenCalledTimes(2);
   });
 
-  it("reports a point with no chunk metadata by its native UUID", async () => {
+  it("carries the native point id of a row this tool did not write", async () => {
+    const uuid = "3f2a1b4c-5d6e-7f80-9a0b-1c2d3e4f5061";
     const fake = makeFake({
       scrollPages: [
         {
           points: [
-            {
-              id: "3f2a1b4c-5d6e-7f80-9a0b-1c2d3e4f5061",
-              payload: { _text: "foreign row" },
-            },
+            { id: uuid, payload: { _text: "foreign uuid row" } },
+            { id: 42, payload: { _text: "foreign integer row" } },
           ],
           next_page_offset: null,
         },
@@ -182,13 +181,45 @@ describe("qdrant scan", () => {
     const db = createQdrantAdapter({ url: "http://localhost:6333" });
 
     const rows = await db.scan!("c");
-    expect(rows).toEqual([{ id: "3f2a1b4c-5d6e-7f80-9a0b-1c2d3e4f5061", sourcePath: undefined }]);
 
-    // Deleting that row must target the same point, not a re-derived UUID.
-    await db.deleteByIds("c", ["3f2a1b4c-5d6e-7f80-9a0b-1c2d3e4f5061"]);
+    expect(rows).toEqual([
+      { id: uuid, nativeId: uuid, sourcePath: undefined },
+      { id: "42", nativeId: 42, sourcePath: undefined },
+    ]);
+
+    // Both native shapes go back to qdrant unchanged, so the delete targets the
+    // point that was scanned — not a UUID derived from its string form.
+    await db.deleteNativeIds!("c", rows.map((row) => row.nativeId!));
     const calls = fake.delete.mock.calls as unknown as Array<
-      [string, { points: Array<string> }]
+      [string, { points: Array<string | number> }]
     >;
-    expect(calls[0]![1].points).toEqual(["3f2a1b4c-5d6e-7f80-9a0b-1c2d3e4f5061"]);
+    expect(calls[0]![1].points).toEqual([uuid, 42]);
+  });
+
+  it("keeps a chunk-id row deletable through the ordinary chunk-id path", async () => {
+    const fake = makeFake({
+      scrollPages: [
+        {
+          points: [
+            { id: "derived-uuid", payload: { _chunkId: "aaaaaaaaaaaaaaaa", sourcePath: "a.md" } },
+          ],
+          next_page_offset: null,
+        },
+      ],
+    });
+    mockQdrant(fake);
+    const { createQdrantAdapter } = await import("../../src/vector-dbs/qdrant.js");
+    const db = createQdrantAdapter({ url: "http://localhost:6333" });
+
+    const rows = await db.scan!("c");
+    expect(rows).toEqual([{ id: "aaaaaaaaaaaaaaaa", sourcePath: "a.md" }]);
+
+    await db.deleteByIds("c", ["aaaaaaaaaaaaaaaa"]);
+    const calls = fake.delete.mock.calls as unknown as Array<
+      [string, { points: Array<string | number> }]
+    >;
+    expect(calls[0]![1].points).toEqual([
+      "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+    ]);
   });
 });

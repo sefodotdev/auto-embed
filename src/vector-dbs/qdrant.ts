@@ -67,13 +67,7 @@ function sanitizePayload(meta: Record<string, unknown>, text: string): Record<st
  * by repeating the 16 hex chars (deterministic, reversible-by-prefix, and
  * the same input always maps to the same UUID so upsert/delete align).
  */
-const UUID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
 function toQdrantId(chunkId: string): string {
-  // A scanned point with no `_chunkId` payload reports its native UUID, which
-  // is already a legal id: expanding it again would invent a different point
-  // and leave the orphan behind. Chunk ids are 16 hex chars and never match.
-  if (UUID_SHAPE.test(chunkId)) return chunkId;
   // Take 32 hex chars: chunkId twice gives us 32 deterministic hex chars.
   const hex = (chunkId + chunkId).slice(0, 32).padEnd(32, "0");
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
@@ -214,10 +208,17 @@ class QdrantAdapter implements VectorDB {
           // Point ids are UUIDs derived from chunk ids; the original id is in
           // the payload so pruning still speaks the manifest's language.
           const payload = point.payload ?? {};
-          const chunkId = typeof payload._chunkId === "string" ? payload._chunkId : String(point.id);
           const sourcePath =
             typeof payload.sourcePath === "string" ? payload.sourcePath : undefined;
-          rows.push({ id: chunkId, sourcePath });
+          // Our own points record their chunk id in the payload. A foreign row
+          // has none, so it is reported by the point id qdrant actually stored —
+          // carried in `nativeId` because that id is not a chunk id and must not
+          // be re-derived from a string on the way back.
+          if (typeof payload._chunkId === "string") {
+            rows.push({ id: payload._chunkId, sourcePath });
+          } else {
+            rows.push({ id: String(point.id), nativeId: point.id, sourcePath });
+          }
         }
         offset = page.next_page_offset ?? null;
         if (offset === null) break;
@@ -231,6 +232,26 @@ class QdrantAdapter implements VectorDB {
       );
     }
     return rows;
+  }
+
+  async deleteNativeIds(
+    collection: string,
+    ids: ReadonlyArray<string | number>,
+  ): Promise<void> {
+    if (ids.length === 0) return;
+    const c = await this.client();
+    try {
+      // These are the point ids qdrant itself returned from a scroll; deleting
+      // by them is the only way to reach a row this tool did not write.
+      await c.delete(collection, { wait: true, points: [...ids] });
+    } catch (err) {
+      const msg = (err as Error).message ?? "";
+      if (/not found|404/i.test(msg)) return;
+      throw new AutoEmbedError(
+        `qdrant: delete failed: ${msg}`,
+        ExitCode.VectorDb,
+      );
+    }
   }
 
   async deleteByIds(collection: string, ids: string[]): Promise<void> {

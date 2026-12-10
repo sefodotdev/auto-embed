@@ -63,6 +63,7 @@ interface FakeDb {
   upsert: ReturnType<typeof vi.fn>;
   deleteByIds: ReturnType<typeof vi.fn>;
   scan: ReturnType<typeof vi.fn>;
+  deleteNativeIds: ReturnType<typeof vi.fn>;
   close: ReturnType<typeof vi.fn>;
 }
 
@@ -72,6 +73,7 @@ function installFakes(
   dim = 1536,
   store?: Map<string, string>,
   sourcePaths = new Map<string, string>(),
+  nativeRows: Array<{ id: string; nativeId: string | number; sourcePath?: string }> = [],
 ): { db: FakeDb; provider: { embed: ReturnType<typeof vi.fn> } } {
   const rows = store ?? new Map<string, string>();
   const db: FakeDb = {
@@ -95,9 +97,16 @@ function installFakes(
         sourcePaths.delete(id);
       }
     }),
-    scan: vi.fn(async () =>
-      [...rows.keys()].map((id) => ({ id, sourcePath: sourcePaths.get(id) })),
-    ),
+    scan: vi.fn(async () => [
+      ...[...rows.keys()].map((id) => ({ id, sourcePath: sourcePaths.get(id) })),
+      ...nativeRows,
+    ]),
+    deleteNativeIds: vi.fn(async (_collection: string, ids: Array<string | number>) => {
+      for (const id of ids) {
+        const index = nativeRows.findIndex((row) => row.nativeId === id);
+        if (index >= 0) nativeRows.splice(index, 1);
+      }
+    }),
     close: vi.fn().mockResolvedValue(undefined),
   };
   const provider = {
@@ -754,5 +763,24 @@ describe("runSync", () => {
     expect(report.vectorsWouldDelete).toBe(bIds.length);
     expect(db.deleteByIds).not.toHaveBeenCalled();
   });
-});
+  it("deletes a foreign row by the adapter's own id, never a re-derived one", async () => {
+    await writeSource("a.md", "# A\n\nalpha body text.\n");
+    const first = installFakes();
+    await runSync(syncInput(["a.md"]));
 
+    const uuid = "3f2a1b4c-5d6e-7f80-9a0b-1c2d3e4f5061";
+    const foreign: Array<{ id: string; nativeId: string | number }> = [
+      { id: uuid, nativeId: uuid },
+      { id: "42", nativeId: 42 },
+    ];
+    const { db } = installFakes(1536, first.db.rows, first.db.sourcePaths, [...foreign]);
+    const report = await runSync(syncInput(["a.md"], { pruneOrphans: true }));
+
+    expect(report.orphanVectors).toBe(2);
+    expect(db.deleteByIds).not.toHaveBeenCalled();
+    const calls = db.deleteNativeIds.mock.calls as unknown as Array<[string, Array<string | number>]>;
+    expect(calls[0]![0]).toBe(COLLECTION);
+    expect(calls[0]![1]).toEqual([uuid, 42]);
+  });
+
+});

@@ -325,8 +325,9 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
     }
     const orphans = await scanOrphans(input, claimed, prunedIds);
     report.orphans = orphans.groups;
-    report.orphanVectors = orphans.ids.length;
-    if (!input.dryRun && orphans.ids.length > 0) {
+    report.orphanVectors = orphans.ids.length + orphans.nativeIds.length;
+    const orphanCount = report.orphanVectors;
+    if (!input.dryRun && orphanCount > 0) {
       const db = await resolveVectorDb({
         db: input.resolved.db,
         config: input.config,
@@ -334,7 +335,17 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
         local: input.local,
       });
       try {
-        await db.deleteByIds(input.collection, orphans.ids);
+        if (orphans.ids.length > 0) await db.deleteByIds(input.collection, orphans.ids);
+        if (orphans.nativeIds.length > 0) {
+          if (typeof db.deleteNativeIds !== "function") {
+            throw new AutoEmbedError(
+              `Cannot delete ${orphans.nativeIds.length} ${input.resolved.db} row${orphans.nativeIds.length === 1 ? "" : "s"} stored under the adapter's own ids.`,
+              ExitCode.VectorDb,
+              "Drop and re-sync the collection instead of pruning orphans.",
+            );
+          }
+          await db.deleteNativeIds(input.collection, orphans.nativeIds);
+        }
       } finally {
         await db.close?.();
       }
@@ -605,7 +616,12 @@ async function scanOrphans(
   input: SyncInput,
   claimed: ReadonlySet<string>,
   excluded: ReadonlySet<string> = new Set(),
-): Promise<{ ids: string[]; groups: { sourcePath: string | null; vectors: number }[] }> {
+): Promise<{
+  ids: string[];
+  /** Rows the adapter stored under its own id; deleted by that id, not a chunk id. */
+  nativeIds: Array<string | number>;
+  groups: { sourcePath: string | null; vectors: number }[];
+}> {
   const db = await resolveVectorDb({
     db: input.resolved.db,
     config: input.config,
@@ -622,17 +638,19 @@ async function scanOrphans(
     }
     const rows = await db.scan(input.collection);
     const ids: string[] = [];
+    const nativeIds: Array<string | number> = [];
     const bySource = new Map<string | null, number>();
     for (const row of rows) {
       if (claimed.has(row.id) || excluded.has(row.id)) continue;
-      ids.push(row.id);
+      if (row.nativeId !== undefined) nativeIds.push(row.nativeId);
+      else ids.push(row.id);
       const key = row.sourcePath ?? null;
       bySource.set(key, (bySource.get(key) ?? 0) + 1);
     }
     const groups = [...bySource.entries()]
       .map(([sourcePath, vectors]) => ({ sourcePath, vectors }))
       .sort((a, b) => (a.sourcePath ?? "\uffff").localeCompare(b.sourcePath ?? "\uffff"));
-    return { ids, groups };
+    return { ids, nativeIds, groups };
   } finally {
     await db.close?.();
   }
