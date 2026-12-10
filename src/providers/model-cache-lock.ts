@@ -126,11 +126,22 @@ async function readLease(filePath: string, epoch: number): Promise<Lease | undef
     if (isMissing(err)) return undefined;
     throw err;
   }
+  let raw: string;
   try {
-    const parsed = JSON.parse(await fsp.readFile(filePath, "utf8")) as LockHolder;
+    raw = await fsp.readFile(filePath, "utf8");
+  } catch (err) {
+    // The lease vanished between the stat and the read: it is genuinely gone.
+    if (isMissing(err)) return undefined;
+    // Any other read failure is inconclusive. Reporting no owner here would
+    // let a live holder's lease age out of HANDSHAKE_MS and be outranked.
+    throw err;
+  }
+  try {
+    const parsed = JSON.parse(raw) as LockHolder;
     if (parsed && typeof parsed === "object" && typeof parsed.token === "string") holder = parsed;
   } catch {
-    // Empty or torn: keep mtime only, the caller decides by age.
+    // Read successfully but empty or torn: a handshake in progress. Keep the
+    // mtime only and let the caller decide by age.
   }
   return { epoch, filePath, mtimeMs: stat.mtimeMs, holder };
 }
@@ -278,6 +289,19 @@ export async function acquireModelCacheLock(
     if (live.length === 0) {
       try {
         if (await claimEpoch(lockDir, prefix, epoch, holder)) {
+          // Winning the exclusive create only proves nobody else picked this
+          // number. The directory can change between our listing and the
+          // create, so re-read before trusting it: if another live lease is
+          // present we did not outrank anyone and must give the epoch back,
+          // otherwise two processes can initialise at once.
+          const others = (await listLeases(lockDir, prefix)).filter(
+            (lease) => lease.epoch !== epoch && leaseIsLive(lease, staleMs, Date.now()),
+          );
+          if (others.length > 0) {
+            await fsp.rm(leasePath(lockDir, prefix, epoch), { force: true }).catch(() => {});
+            await sleep(pollMs);
+            continue;
+          }
           myEpoch = epoch;
           break;
         }
@@ -345,14 +369,15 @@ export async function acquireModelCacheLock(
   };
 }
 
-async function listCacheFiles(cacheDir: string): Promise<Record<string, number>> {
+async function listCacheFiles(cacheDir: string): Promise<Record<string, number> | undefined> {
   const files: Record<string, number> = {};
   const walk = async (dir: string): Promise<void> => {
     let entries;
     try {
       entries = await fsp.readdir(dir, { withFileTypes: true });
-    } catch {
-      return;
+    } catch (err) {
+      if (isMissing(err)) return;
+      throw err;
     }
     for (const entry of entries) {
       if (entry.name === BOOKKEEPING_DIR) continue;
@@ -362,13 +387,25 @@ async function listCacheFiles(cacheDir: string): Promise<Record<string, number>>
       } else if (entry.isFile() && !entry.name.endsWith(".part")) {
         try {
           files[path.relative(cacheDir, abs).split(path.sep).join("/")] = (await fsp.stat(abs)).size;
-        } catch {
-          // vanished between readdir and stat; leave it out of the stamp
+        } catch (err) {
+          // Vanished between readdir and stat: the snapshot would under-report
+          // what is on disk, which reads back as "ready" when it is not.
+          throw err;
         }
       }
     }
   };
-  await walk(cacheDir);
+  try {
+    await walk(cacheDir);
+  } catch (err) {
+    // A partial inventory records too few files, so a later deletion of the
+    // ones it missed would still read as ready. Refuse to publish it.
+    log.debug(`could not inventory the model cache for the readiness stamp: ${(err as Error).message}`);
+    return undefined;
+  }
+  // An empty inventory would make isModelCacheReady() true for every later run,
+  // including after the weights are deleted.
+  if (Object.keys(files).length === 0) return undefined;
   return files;
 }
 
@@ -389,11 +426,13 @@ export async function recordModelCacheReady(
   model: string,
 ): Promise<void> {
   const { stampPath } = modelCacheBookkeepingPaths(cacheDir, fastembedKey);
+  const files = await listCacheFiles(cacheDir);
+  if (!files) return;
   const stamp: ModelCacheStamp = {
     version: STAMP_VERSION,
     fastembedKey,
     model,
-    files: await listCacheFiles(cacheDir),
+    files,
     timestamp: new Date().toISOString(),
   };
   const tmp = `${stampPath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
@@ -402,7 +441,8 @@ export async function recordModelCacheReady(
     await fsp.writeFile(tmp, JSON.stringify(stamp));
     await fsp.rename(tmp, stampPath);
   } catch (err) {
-    await fsp.rm(tmp, { force: true });
+    // Unreadable bookkeeping must not reject an initialization that succeeded.
+    await fsp.rm(tmp, { force: true }).catch(() => {});
     log.debug(`could not record model cache readiness: ${(err as Error).message}`);
   }
 }

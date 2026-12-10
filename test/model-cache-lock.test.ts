@@ -269,6 +269,34 @@ describe("model cache lock", () => {
     expect(await readLeases()).toEqual([expect.objectContaining({ epoch: 1, token: "holder" })]);
   });
 
+  it("refuses to outrank a live lease whose contents it could not read", async () => {
+    // A stat that succeeds followed by a read that fails is inconclusive. If we
+    // reported "no owner" the live holder's lease would age out of the
+    // handshake window and be outranked while it is still downloading.
+    await writeLease(1, { pid: process.pid, host: os.hostname(), token: "live" });
+    const leasePath = path.join(paths().lockDir, `${paths().leasePrefix}1`);
+    const sixSecondsAgo = new Date(Date.now() - 6_000);
+    await fsp.utimes(leasePath, sixSecondsAgo, sixSecondsAgo);
+
+    const realReadFile = fsp.readFile;
+    let failed = 0;
+    const spy = vi.spyOn(fsp, "readFile").mockImplementation(async (...args: any[]) => {
+      if (String(args[0]).includes(paths().leasePrefix) && failed === 0) {
+        failed += 1;
+        throw Object.assign(new Error("EIO"), { code: "EIO" });
+      }
+      return (realReadFile as any)(...args);
+    });
+    try {
+      await expect(
+        acquireModelCacheLock(cacheDir, KEY, { pollMs: 5, waitMs: 5_000 }),
+      ).rejects.toMatchObject({ code: "EIO" });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await readLeases()).toEqual([expect.objectContaining({ epoch: 1, token: "live" })]);
+  });
+
   it("still takes the lock when the lease directory does not exist yet", async () => {
     await fsp.rm(paths().lockDir, { recursive: true, force: true });
     const lock = await acquireModelCacheLock(cacheDir, KEY, { pollMs: 5, waitMs: 5_000 });
@@ -326,6 +354,41 @@ describe("model cache readiness stamp", () => {
     await fsp.rm(path.join(cacheDir, modelDir, "model_optimized.onnx.part"));
     await fsp.rm(path.join(paths().lockDir, `${paths().leasePrefix}1`), { force: true });
     expect(await isModelCacheReady(cacheDir, KEY)).toBe(true);
+  });
+
+  it("does not publish readiness from an empty inventory", async () => {
+    // An empty file map makes isModelCacheReady() true forever, including after
+    // the weights are deleted.
+    await recordModelCacheReady(cacheDir, KEY, "BAAI/bge-small-en-v1.5");
+    expect(await isModelCacheReady(cacheDir, KEY)).toBe(false);
+    await expect(fsp.stat(paths().stampPath)).rejects.toThrow(/ENOENT/);
+  });
+
+  it("does not publish readiness when the inventory scan fails", async () => {
+    await writeModel({ "model_optimized.onnx": 16 });
+    const realReaddir = fsp.readdir;
+    const spy = vi.spyOn(fsp, "readdir").mockImplementation(async (...args: any[]) => {
+      if (String(args[0]).startsWith(cacheDir)) {
+        throw Object.assign(new Error("EIO"), { code: "EIO" });
+      }
+      return (realReaddir as any)(...args);
+    });
+    try {
+      await recordModelCacheReady(cacheDir, KEY, "BAAI/bge-small-en-v1.5");
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await isModelCacheReady(cacheDir, KEY)).toBe(false);
+  });
+
+  it("does not let an unreadable bookkeeping directory reject a successful init", async () => {
+    await fsp.mkdir(paths().lockDir, { recursive: true });
+    await fsp.chmod(paths().lockDir, 0o000);
+    try {
+      await expect(recordModelCacheReady(cacheDir, KEY, "BAAI/bge-small-en-v1.5")).resolves.toBeUndefined();
+    } finally {
+      await fsp.chmod(paths().lockDir, 0o755);
+    }
   });
 
   it("treats an unreadable stamp as not ready", async () => {
