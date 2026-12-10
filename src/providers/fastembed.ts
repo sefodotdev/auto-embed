@@ -6,6 +6,11 @@ interface FlagEmbeddingInstance {
   embed(texts: string[], batchSize?: number): AsyncIterable<number[][] | Float32Array[]>;
 }
 
+interface FastembedModule {
+  FlagEmbedding: { init(opts: { model: string; maxLength?: number }): Promise<FlagEmbeddingInstance> };
+  EmbeddingModel: Record<string, string>;
+}
+
 /** Map our canonical model names to fastembed's EmbeddingModel enum values. */
 const MODEL_MAP: Record<string, string> = {
   "BAAI/bge-small-en-v1.5": "fast-bge-small-en-v1.5",
@@ -18,7 +23,7 @@ const MODEL_MAP: Record<string, string> = {
 
 const cache = new Map<string, Promise<FlagEmbeddingInstance>>();
 
-async function getModel(modelName: string): Promise<FlagEmbeddingInstance> {
+function fastembedKeyFor(modelName: string): string {
   const fastembedKey = MODEL_MAP[modelName];
   if (!fastembedKey) {
     throw new AutoEmbedError(
@@ -27,16 +32,54 @@ async function getModel(modelName: string): Promise<FlagEmbeddingInstance> {
       `Supported: ${Object.keys(MODEL_MAP).join(", ")}.`,
     );
   }
+  return fastembedKey;
+}
+
+/**
+ * Resolve a canonical model name to the value fastembed currently exports.
+ * The enum has kept these values across v2 and v3, but we look them up instead
+ * of assuming so a future rename fails with a clear message.
+ */
+export function resolveEmbeddingModel(
+  modelName: string,
+  embeddingModel: Record<string, string>,
+): string {
+  const fastembedKey = fastembedKeyFor(modelName);
+  const enumValue = Object.values(embeddingModel).find((v) => v === fastembedKey);
+  if (!enumValue) {
+    throw new AutoEmbedError(
+      `fastembed dropped support for "${fastembedKey}". Pick another model.`,
+      ExitCode.ProviderApi,
+    );
+  }
+  return enumValue;
+}
+
+/**
+ * fastembed 3 downloads weights from the Hugging Face hub, so a failed first
+ * run is usually a network or mirror problem (fastembed 2 surfaced it as a
+ * cryptic `TAR_BAD_ARCHIVE` because it decompressed an error page).
+ */
+export function localModelError(modelName: string, err: unknown): AutoEmbedError {
+  const detail = err instanceof Error ? err.message : String(err);
+  return new AutoEmbedError(
+    `Could not prepare the local embedding model "${modelName}": ${detail}`,
+    ExitCode.ProviderApi,
+    "The model weights are downloaded from the Hugging Face hub on first use. " +
+      "Check your network or point HF_ENDPOINT at a reachable mirror, then retry. " +
+      "Cached weights live in ./local_cache.",
+  );
+}
+
+async function getModel(modelName: string): Promise<FlagEmbeddingInstance> {
+  const fastembedKey = fastembedKeyFor(modelName);
   const existing = cache.get(fastembedKey);
   if (existing) return existing;
 
   const promise = (async () => {
-    let mod: {
-      FlagEmbedding: { init(opts: { model: string; maxLength?: number }): Promise<FlagEmbeddingInstance> };
-      EmbeddingModel: Record<string, string>;
-    };
+    let mod: FastembedModule;
     try {
-      mod = (await import("fastembed")) as unknown as typeof mod;
+      mod = (await import("fastembed")) as unknown as FastembedModule;
     } catch (err) {
       throw new AutoEmbedError(
         `Failed to load fastembed: ${(err as Error).message}`,
@@ -44,14 +87,12 @@ async function getModel(modelName: string): Promise<FlagEmbeddingInstance> {
         "Reinstall dependencies with `bun install` or `npm install`.",
       );
     }
-    const enumValue = Object.values(mod.EmbeddingModel).find((v) => v === fastembedKey);
-    if (!enumValue) {
-      throw new AutoEmbedError(
-        `fastembed dropped support for "${fastembedKey}". Pick another model.`,
-        ExitCode.ProviderApi,
-      );
+    const enumValue = resolveEmbeddingModel(modelName, mod.EmbeddingModel);
+    try {
+      return await mod.FlagEmbedding.init({ model: enumValue, maxLength: 512 });
+    } catch (err) {
+      throw localModelError(modelName, err);
     }
-    return mod.FlagEmbedding.init({ model: enumValue, maxLength: 512 });
   })();
 
   cache.set(fastembedKey, promise);
