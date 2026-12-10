@@ -242,6 +242,7 @@ describe("runSync", () => {
       ...syncInput([]),
       collection: "manual",
       prune: true,
+      scopes: [tmp],
     });
     expect(report.pruned.map((entry) => entry.sourcePath)).toEqual(["b.md"]);
     expect(await manifestSourcePaths()).toEqual(["a.md"]);
@@ -353,11 +354,47 @@ describe("runSync", () => {
     await fsp.rm(path.join(tmp, "only.md"));
 
     const { db } = installFakes();
-    const report = await runSync(syncInput([], { prune: true }));
+    const report = await runSync(syncInput([], { prune: true, scopes: [tmp] }));
 
     expect(report.pruned).toEqual([{ sourcePath: "only.md", vectors: onlyIds.length }]);
     expect(db.deleteByIds).toHaveBeenCalledTimes(1);
     expect(await manifestSourcePaths()).toEqual([]);
+  });
+
+  it("refuses a zero-input prune whose inputs do not cover the collection", async () => {
+    await writeSource("docs/a.md", "# A\n\nalpha body text.\n");
+    await runSync(syncInput(["docs/a.md"]));
+    await fsp.mkdir(path.join(tmp, "empty-dir"), { recursive: true });
+
+    const { db } = installFakes();
+    const error = await runSync(
+      syncInput([], { prune: true, scopes: [path.join(tmp, "empty-dir")] }),
+    ).catch((err) => err);
+
+    expect(isAutoEmbedError(error)).toBe(true);
+    expect(error.exitCode).toBe(1);
+    expect(error.message).toMatch(/outside this run's inputs/);
+    expect(db.deleteByIds).not.toHaveBeenCalled();
+    expect(await manifestSourcePaths()).toEqual(["docs/a.md"]);
+  });
+
+  it("counts a source's stale vectors in a dry run", async () => {
+    await writeSource("a.md", "# A\n\nfirst wording of the document body.\n");
+    await runSync(syncInput(["a.md"]));
+    const v1Ids = await lockIds("a.md");
+    await writeSource("a.md", "# A\n\ncompletely rewritten wording, nothing shared.\n");
+    await runSync({
+      ...syncInput([]),
+      files: [{ file: "a.md", plan: planFor("a.md", "manual") }],
+      collection: "manual",
+    });
+
+    const { db } = installFakes();
+    const report = await runSync(syncInput(["a.md"], { dryRun: true }));
+
+    expect(report.vectorsWouldDelete).toBe(v1Ids.length);
+    expect(report.sources[0]!.vectorsDeleted).toBe(v1Ids.length);
+    expect(db.deleteByIds).not.toHaveBeenCalled();
   });
 
   it("shows exactly what a --prune dry run would delete without deleting it", async () => {

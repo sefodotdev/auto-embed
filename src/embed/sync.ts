@@ -1,4 +1,5 @@
 import fsp from "node:fs/promises";
+import path from "node:path";
 import { chunkSource } from "../chunker/index.js";
 import { countTokensSync, primeTokenizer } from "../chunker/tokens.js";
 import { Config } from "../config/index.js";
@@ -44,6 +45,13 @@ export interface SyncInput {
   overrides?: { batchSize?: number; concurrency?: number };
   signal?: AbortSignal;
   baseDir?: string;
+  /**
+   * Absolute paths of the inputs this run named (directories, files). A run with
+   * no sources at all may only prune entries inside them: an empty directory is
+   * a legal "everything here is gone", but a mistyped path must not be read as
+   * "the whole collection is gone".
+   */
+  scopes?: readonly string[];
 }
 
 export type SyncSourceStatus = "added" | "updated" | "unchanged";
@@ -136,7 +144,8 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
   const record = (result: SyncSourceResult, model: string): void => {
     report.sources.push(result);
     report.tokensReused += result.tokensReused;
-    report.vectorsDeleted += result.vectorsDeleted;
+    if (input.dryRun) report.vectorsWouldDelete += result.vectorsDeleted;
+    else report.vectorsDeleted += result.vectorsDeleted;
     const usd = estimateCost(result.tokensReused, model).usd;
     if (usd === null) usdKnown = false;
     else report.usdSaved = (report.usdSaved ?? 0) + usd;
@@ -161,7 +170,24 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
       report.missing.push({ sourcePath, vectors: source.chunkIds.length });
     }
   }
-  report.missing.sort((a, b) => (a.sourcePath < b.sourcePath ? -1 : a.sourcePath > b.sourcePath ? 1 : 0));
+  report.missing.sort((a, b) =>
+    a.sourcePath < b.sourcePath ? -1 : a.sourcePath > b.sourcePath ? 1 : 0,
+  );
+
+  if (input.prune && visited.size === 0 && report.missing.length > 0) {
+    const outside = report.missing.filter((entry) => !coveredBy(input.scopes, entry.sourcePath, baseDir));
+    if (outside.length > 0) {
+      const preview = outside
+        .slice(0, 3)
+        .map((entry) => entry.sourcePath)
+        .join(", ");
+      throw new AutoEmbedError(
+        `Refusing to prune ${outside.length} source${outside.length === 1 ? "" : "s"} outside this run's inputs (${preview}${outside.length > 3 ? ", …" : ""}).`,
+        ExitCode.UserConfig,
+        "Name the directory that held them, or re-run without --prune.",
+      );
+    }
+  }
 
   // Track what is on disk so an unchanged reconciliation rewrites nothing.
   let persisted = JSON.stringify(previous?.sources ?? []);
@@ -195,7 +221,7 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
       source,
       ids: source.chunkIds.filter((id) => !retained.has(id)),
     }));
-    report.vectorsWouldDelete = candidates.reduce((sum, c) => sum + c.ids.length, 0);
+    report.vectorsWouldDelete += candidates.reduce((sum, c) => sum + c.ids.length, 0);
 
     if (input.dryRun) {
       report.pruned = candidates.map((candidate) => ({
@@ -427,9 +453,23 @@ async function previewSource(args: {
     status: unchanged ? "unchanged" : "updated",
     chunkCount: ids.length,
     embeddedCount: ids.length - kept,
-    vectorsDeleted: 0,
+    // The real run deletes exactly these; a preview has to count them too.
+    vectorsDeleted: unchanged ? 0 : staleVectorIds(prior, ids, known).length,
     tokensReused: reused,
   };
+}
+
+function coveredBy(
+  scopes: readonly string[] | undefined,
+  sourcePath: string,
+  baseDir: string,
+): boolean {
+  if (!scopes || scopes.length === 0) return false;
+  const abs = path.resolve(baseDir, sourcePath);
+  return scopes.some((scope) => {
+    const rel = path.relative(scope, abs);
+    return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  });
 }
 
 function sameIds(a: readonly string[], b: readonly string[]): boolean {

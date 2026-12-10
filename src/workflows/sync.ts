@@ -94,6 +94,7 @@ export async function runSyncWorkflow(
       dryRun: opts.dryRun,
       overrides: { batchSize: opts.batchSize, concurrency: opts.concurrency },
       signal,
+      scopes: inputArgs.map((arg) => path.resolve(process.cwd(), arg)),
     });
     printSyncReport(report);
   });
@@ -135,8 +136,12 @@ function printSyncReport(report: SyncReport): void {
     const verb = report.dryRun
       ? `would ${source.status === "added" ? "add" : "update"}`
       : source.status;
+    const stale =
+      source.vectorsDeleted > 0
+        ? `, ${source.vectorsDeleted} stale vector${source.vectorsDeleted === 1 ? "" : "s"} ${report.dryRun ? "would be " : ""}deleted`
+        : "";
     process.stdout.write(
-      `${pc.green("✓")} ${verb} ${pc.bold(base)} into ${report.collection} (${embedded}${report.dryRun ? "" : " embedded"}).\n`,
+      `${pc.green("✓")} ${verb} ${pc.bold(base)} into ${report.collection} (${embedded}${report.dryRun ? "" : " embedded"}${stale}).\n`,
     );
   }
 
