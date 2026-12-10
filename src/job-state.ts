@@ -79,8 +79,13 @@ export async function loadOrCreateJob(
 
   const existing = await readManifest(manifestPath);
   if (existing) {
-    assertMatchesSpec(existing, spec);
-    return existing;
+    assertSameJobKey(existing, spec);
+    // The key covers the source, the plan, the model and the target, but not the
+    // chunk set: the same job reaches a different target set when the lockfile
+    // moved under it (a retarget, a resolved `pending` ID). The checkpoint then
+    // describes work this run will not do, and resuming from it would skip rows
+    // the retarget has to write, so it is replaced rather than trusted.
+    if (sameChunkSet(existing, spec)) return existing;
   }
 
   const manifest: JobManifest = {
@@ -218,7 +223,12 @@ async function writeManifestAt(manifest: JobManifest, manifestPath: string): Pro
   }
 }
 
-function assertMatchesSpec(manifest: JobManifest, spec: JobSpec): void {
+/**
+ * A manifest at this path whose key is not this spec's key is not a file this
+ * job wrote: the name is derived from the spec, so a mismatch means the
+ * directory was hand-edited or two runs disagree about the key function.
+ */
+function assertSameJobKey(manifest: JobManifest, spec: JobSpec): void {
   if (manifest.jobKey !== jobKeyFor(spec)) {
     throw new AutoEmbedError(
       `Job manifest key mismatch for ${spec.sourcePath}.`,
@@ -226,16 +236,15 @@ function assertMatchesSpec(manifest: JobManifest, spec: JobSpec): void {
       "Remove the invalid job file to restart this ingestion safely.",
     );
   }
-  const expectedTarget = JSON.stringify(spec.targetChunkIds);
-  const expectedRemoved = JSON.stringify(spec.removedChunkIds);
-  if (
-    JSON.stringify(manifest.targetChunkIds) !== expectedTarget ||
-    JSON.stringify(manifest.removedChunkIds) !== expectedRemoved
-  ) {
-    throw new AutoEmbedError(
-      `Job manifest chunk set changed for ${spec.sourcePath}.`,
-      ExitCode.Integrity,
-      "Remove the invalid job file to restart this ingestion safely.",
-    );
-  }
+}
+
+/**
+ * Whether a stored manifest describes the same work as this spec. Anything it
+ * retained beyond that — the checkpoint — is dropped by the caller.
+ */
+function sameChunkSet(manifest: JobManifest, spec: JobSpec): boolean {
+  return (
+    JSON.stringify(manifest.targetChunkIds) === JSON.stringify(spec.targetChunkIds) &&
+    JSON.stringify(manifest.removedChunkIds) === JSON.stringify(spec.removedChunkIds)
+  );
 }

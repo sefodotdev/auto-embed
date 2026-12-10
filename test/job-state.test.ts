@@ -62,6 +62,19 @@ describe("durable job state", () => {
     expect(resumed.completedChunkIds).toEqual([ids[0], ids[2]]);
   });
 
+  it("replaces a checkpoint whose chunk set the same job no longer targets", async () => {
+    const initial = await loadOrCreateJob(spec(), { baseDir: tmp });
+    await checkpointJob(initial, [ids[0]!], { baseDir: tmp });
+
+    // The key does not cover the chunk set, so a retarget reaches this same job
+    // with a wider target set. Its checkpoint describes rows this run must write.
+    const wider = { ...spec(), targetChunkIds: [...ids, "4444444444444444"] };
+    const restarted = await loadOrCreateJob(wider, { baseDir: tmp });
+    expect(restarted.completedChunkIds).toEqual([]);
+    expect(restarted.targetChunkIds).toEqual(wider.targetChunkIds);
+    expect((await loadOrCreateJob(wider, { baseDir: tmp })).completedChunkIds).toEqual([]);
+  });
+
   it("rejects checkpoint IDs that are not part of the target job", async () => {
     const initial = await loadOrCreateJob(spec(), { baseDir: tmp });
     await expect(

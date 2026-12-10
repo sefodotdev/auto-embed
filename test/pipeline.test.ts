@@ -7,6 +7,7 @@ import type { Lockfile } from "../src/lockfile.js";
 import { readFile } from "node:fs/promises";
 import { heuristicPlan } from "../src/plan/heuristic.js";
 import { hashPlan } from "../src/plan/schema.js";
+import { jobKeyFor, jobManifestPathFor } from "../src/job-state.js";
 import type { Embedded } from "../src/embed/engine.js";
 
 let tmp: string;
@@ -902,6 +903,116 @@ describe("runPipeline", () => {
       lock!.chunks.map((c) => c.id),
     );
     expect((await readLockfile(file))?.vectorDb).toBe("pgvector");
+  });
+
+  it("completes a retarget past a checkpoint for a smaller chunk set", async () => {
+    const file = path.join(tmp, "doc.md");
+    await fsp.writeFile(file, "# Guide\n\nKubernetes schedules containers in a cluster.\n");
+    let lock: Lockfile | null = null;
+    {
+      const { runPipeline } = await setupPipelineWithFakes(4, { dbName: "pgvector" });
+      await runPipeline({
+        file,
+        config: {},
+        env: {},
+        resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "pgvector" },
+        overrides: { collection: "docs" },
+      });
+      lock = await readLockfile(file);
+    }
+
+    // An incremental pgvector run on a grown source committed only the new chunk
+    // and died, leaving a job whose target set is that chunk alone. The job key
+    // does not cover the chunk set, so returning to pgvector after a chroma run
+    // finds it: the retarget writes every chunk, and the stale checkpoint must
+    // not turn that into an integrity failure.
+    await fsp.writeFile(file, "# Guide\n\nKubernetes schedules containers in a cluster.\n\n## More\n\nNodes run pods.\n");
+    const grown = heuristicPlan({
+      sourcePath: file,
+      embeddingModel: "fake-model",
+      overrides: { collection: "docs" },
+    });
+    vi.resetModules();
+    let staleJobPath = "";
+    {
+      const { runPipeline } = await setupPipelineWithFakes(4, { dbName: "pgvector" });
+      const outcome = await runPipeline({
+        file,
+        config: {},
+        env: {},
+        resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "pgvector" },
+        overrides: { collection: "docs" },
+      });
+      expect(outcome.kind).toBe("embedded");
+      const chunkIds = (await readLockfile(file))!.chunks.map((c) => c.id);
+      const spec = {
+        sourcePath: file,
+        sourceHash: await hashFile(file),
+        planHash: hashPlan(grown),
+        embeddingProvider: "openai",
+        embeddingModel: "fake-model",
+        dimensions: 4,
+        collection: "docs",
+        vectorDb: "pgvector",
+        chunkerVersion: "7",
+        targetChunkIds: [chunkIds[chunkIds.length - 1]!],
+        removedChunkIds: [],
+      };
+      staleJobPath = jobManifestPathFor(spec, process.cwd());
+      await fsp.mkdir(path.dirname(staleJobPath), { recursive: true });
+      await fsp.writeFile(
+        staleJobPath,
+        JSON.stringify(
+          {
+            version: 1,
+            jobKey: jobKeyFor(spec),
+            sourcePath: file,
+            sourceHash: spec.sourceHash,
+            planHash: spec.planHash,
+            embeddingProvider: "openai",
+            embeddingModel: "fake-model",
+            dimensions: 4,
+            collection: "docs",
+            vectorDb: "pgvector",
+            chunkerVersion: "7",
+            targetChunkIds: spec.targetChunkIds,
+            removedChunkIds: [],
+            completedChunkIds: [],
+            timestamp: new Date().toISOString(),
+          },
+          null,
+          2,
+        ),
+      );
+    }
+
+    // Look, then return: the lock now names chroma, so this run is a retarget
+    // whose target set is every chunk — wider than the checkpoint's.
+    vi.resetModules();
+    {
+      const { runPipeline } = await setupPipelineWithFakes(4, { dbName: "chroma" });
+      await runPipeline({
+        file,
+        config: {},
+        env: {},
+        resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+        overrides: { collection: "docs" },
+      });
+    }
+    vi.resetModules();
+    const { runPipeline, db } = await setupPipelineWithFakes(4, { dbName: "pgvector" });
+    const outcome = await runPipeline({
+      file,
+      config: {},
+      env: {},
+      resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "pgvector" },
+      overrides: { collection: "docs" },
+    });
+
+    expect(outcome.kind).toBe("embedded");
+    expect(db.upserts.flatMap((u) => u.rows.map((r) => r.id))).toEqual(
+      (await readLockfile(file))!.chunks.map((c) => c.id),
+    );
   });
 
   it("clears a completed checkpoint for a row it deletes", async () => {
