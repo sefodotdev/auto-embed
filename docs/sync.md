@@ -44,6 +44,16 @@ deleted after its replacement upserts land, with or without `--prune`. A source 
 the manifest that this run did not visit is **missing**: without `--prune` it is
 reported and its vectors are kept.
 
+Chunk IDs are what make this reconciliation per chunk rather than per file. A
+Markdown chunk's ID carries its header breadcrumb, a PDF chunk's its page, a JSON
+chunk's its path, and a CSV row or JSONL line is identified by its text plus the
+`ordinal` count of byte-identical records before it — never by its row or line
+number, which is only where the record happens to sit today. Inserting a record
+above others therefore leaves every other record's ID alone, and only a changed
+record is re-embedded. The one ambiguous case is byte-identical records: they are
+interchangeable, so deleting one of a copy-pair leaves the survivor wearing the
+deleted record's ID; its vectors are identical, so nothing is re-embedded.
+
 ## Prune
 
 `--prune` reconciles the **whole collection** against this run's inputs. Syncing a

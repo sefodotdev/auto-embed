@@ -268,6 +268,43 @@ describe("runPipeline", () => {
     expect(refreshed.every((row) => !embeddedTexts.some((t) => t.includes(row.id)))).toBe(true);
   });
 
+  it("re-embeds only the inserted CSV row, not the rows below it", async () => {
+    const file = path.join(tmp, "people.csv");
+    await fsp.writeFile(file, "id,name\n1,Ada\n2,Alan\n");
+    {
+      const { runPipeline } = await setupPipelineWithFakes();
+      await runPipeline({
+        file,
+        config: {},
+        env: {},
+        resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+      });
+    }
+
+    await fsp.writeFile(file, "id,name\n0,Inserted\n1,Ada\n2,Alan\n");
+    vi.resetModules();
+    const { runPipeline, provider, db } = await setupPipelineWithFakes();
+    const r = await runPipeline({
+      file,
+      config: {},
+      env: {},
+      resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+    });
+
+    expect(r.kind).toBe("embedded");
+    if (r.kind !== "embedded") throw new Error("type guard");
+    expect(r.addedCount).toBe(1);
+    expect(r.removedCount).toBe(0);
+    expect(r.keptCount).toBe(2);
+    const embeddedTexts = provider.embed.mock.calls.flatMap((c) => c[0] as string[]);
+    expect(embeddedTexts).toHaveLength(1);
+    expect(embeddedTexts[0]).toContain("Inserted");
+    expect(db.deleteByIds).not.toHaveBeenCalled();
+    // Row 1 is now row 2, so its stored row number is refreshed in place.
+    const refreshed = db.metadataUpdates.flatMap((u) => u.rows);
+    expect(refreshed.length).toBeGreaterThan(0);
+  });
+
   it("re-embeds nothing when sections are only reordered", async () => {
     const file = path.join(tmp, "doc.md");
     const sections = ["# A", "alpha body text", "# B", "beta body text", "# C", "gamma body text"];
