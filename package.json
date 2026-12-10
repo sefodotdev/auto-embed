@@ -71,7 +71,7 @@
     "remark-parse": "^11.0.0",
     "tinyglobby": "^0.2.14",
     "unified": "^11.0.5",
-    "unpdf": "^1.6.2",
+    "unpdf": "1.8.1",
     "zod": "^3.25.76"
   },
   "devDependencies": {

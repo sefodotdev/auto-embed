@@ -20,6 +20,11 @@ import type { WorkflowDraft } from "../src/workflows/types.js";
 
 const temporaryDirectories: string[] = [];
 
+/** Windows resolves relative paths with backslashes; assertions below use POSIX form. */
+function relativePath(cwd: string, file: string): string {
+  return path.relative(cwd, file).split(path.sep).join("/");
+}
+
 afterEach(async () => {
   await Promise.all(temporaryDirectories.splice(0).map((directory) =>
     fsp.rm(directory, { recursive: true, force: true })
@@ -64,7 +69,7 @@ describe("interactive input collection", () => {
     const prompt = new ScriptedPrompt(["input", "**/*.md", true, "done"]);
     const result = await collectInputs(prompt, cwd);
 
-    expect(result?.resolvedFiles.map((file) => path.relative(cwd, file))).toEqual([
+    expect(result?.resolvedFiles.map((file) => relativePath(cwd, file))).toEqual([
       "docs/a.md",
       "docs/nested/b.md",
     ]);
@@ -84,7 +89,7 @@ describe("interactive input collection", () => {
     ]);
     const result = await collectInputs(prompt, cwd);
 
-    expect(result?.resolvedFiles.map((file) => path.relative(cwd, file))).toEqual([
+    expect(result?.resolvedFiles.map((file) => relativePath(cwd, file))).toEqual([
       "docs/a.md",
       "docs/nested/b.md",
     ]);
