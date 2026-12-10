@@ -2,8 +2,8 @@
 
 ## Supported versions
 
-`auto-embed` is moving to the `2.x` line. Once `2.0.0` is published, only the
-latest `2.x` minor release receives security fixes.
+`auto-embed` is moving to the `2.x` line. Once `2.0.0` is published with the
+`latest` dist-tag, only the latest `2.x` minor release receives security fixes.
 
 | Version | Supported |
 |---|---|
