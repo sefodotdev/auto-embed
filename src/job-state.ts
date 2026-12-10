@@ -129,6 +129,45 @@ export async function checkpointJob(
   return updated;
 }
 
+/**
+ * Drop chunk IDs from every job manifest for this source. A checkpoint says a row
+ * was written; once the row is deleted, that claim must not survive, or a later
+ * run with the same source and plan resumes and skips a chunk that is gone.
+ */
+export async function forgetCompletedChunks(
+  sourcePath: string,
+  ids: readonly string[],
+  options: JobStateOptions = {},
+): Promise<void> {
+  if (ids.length === 0) return;
+  const base = path.resolve(options.baseDir ?? process.cwd());
+  const jobsDir = path.join(base, LOCKFILE_DIR, JOBS_DIR);
+  let entries: string[];
+  try {
+    entries = await fsp.readdir(jobsDir);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw err;
+  }
+  const dropped = new Set(ids);
+  const target = path.resolve(sourcePath);
+  for (const entry of entries) {
+    if (!entry.endsWith(".job.json")) continue;
+    const manifestPath = path.join(jobsDir, entry);
+    const manifest = await readManifest(manifestPath);
+    if (!manifest || path.resolve(manifest.sourcePath) !== target) continue;
+    if (!manifest.completedChunkIds.some((id) => dropped.has(id))) continue;
+    const updated: JobManifest = {
+      ...manifest,
+      completedChunkIds: manifest.completedChunkIds.filter((id) => !dropped.has(id)),
+      timestamp: new Date().toISOString(),
+    };
+    // Written back where it was read: the file name is derived from the spec the
+    // manifest was created with, not necessarily from its current fields.
+    await writeManifestAt(updated, manifestPath);
+  }
+}
+
 export async function removeJob(
   manifest: JobManifest | JobSpec,
   options: JobStateOptions = {},
@@ -157,7 +196,10 @@ async function readManifest(manifestPath: string): Promise<JobManifest | null> {
 }
 
 async function writeManifest(manifest: JobManifest, baseDir?: string): Promise<void> {
-  const manifestPath = jobManifestPathFor(manifest, baseDir);
+  await writeManifestAt(manifest, jobManifestPathFor(manifest, baseDir));
+}
+
+async function writeManifestAt(manifest: JobManifest, manifestPath: string): Promise<void> {
   await fsp.mkdir(path.dirname(manifestPath), { recursive: true });
   const tempPath = `${manifestPath}.${process.pid}.tmp`;
   try {

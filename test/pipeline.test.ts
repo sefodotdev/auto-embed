@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { hashFile, legacyLockfilePathFor, readLegacyLockfile, readLockfile, writeLockfile } from "../src/lockfile.js";
 import type { Lockfile } from "../src/lockfile.js";
+import { readFile } from "node:fs/promises";
 import { heuristicPlan } from "../src/plan/heuristic.js";
 import { hashPlan } from "../src/plan/schema.js";
 import type { Embedded } from "../src/embed/engine.js";
@@ -839,6 +840,66 @@ describe("runPipeline", () => {
     expect(db.upserts.flatMap((u) => u.rows.map((r) => r.id))).toEqual([lock!.chunks[0]!.id]);
     expect((await readLockfile(file))?.pending ?? []).toEqual([]);
     expect((await readLockfile(file))?.collection).toBe("second");
+  });
+
+  it("clears a completed checkpoint for a row it deletes", async () => {
+    const file = path.join(tmp, "doc.md");
+    await fsp.writeFile(file, "# Guide\n\nKubernetes schedules containers in a cluster.\n");
+    let chunkId = "";
+    {
+      const { runPipeline } = await setupPipelineWithFakes();
+      await runPipeline({
+        file,
+        config: {},
+        env: {},
+        resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+        overrides: { metadata: { owner: "ada" } },
+      });
+      chunkId = (await readLockfile(file))!.chunks[0]!.id;
+    }
+
+    // Another job for this source recorded this chunk as written and then died
+    // before publishing its lockfile; the lockfile still lists it as replaced.
+    const jobsDir = path.join(tmp, ".auto-embed", "jobs");
+    await fsp.mkdir(jobsDir, { recursive: true });
+    const stale = {
+      version: 1 as const,
+      jobKey: "a".repeat(64),
+      sourcePath: file,
+      sourceHash: "b".repeat(64),
+      planHash: "c".repeat(64),
+      embeddingProvider: "openai",
+      embeddingModel: "fake-model",
+      dimensions: 4,
+      collection: "doc",
+      vectorDb: "fake-db",
+      chunkerVersion: "7",
+      targetChunkIds: [chunkId],
+      removedChunkIds: [],
+      completedChunkIds: [chunkId],
+      timestamp: new Date().toISOString(),
+    };
+    const stalePath = path.join(jobsDir, "stale.job.json");
+    await fsp.writeFile(stalePath, JSON.stringify(stale, null, 2));
+
+    // The plan no longer produces the chunk, so this run deletes its row: the
+    // checkpoint that says it exists must not survive.
+    await fsp.writeFile(file, "# Guide\n");
+    await writeLockfile({ ...(await readLockfile(file))!, pending: [chunkId] });
+    vi.resetModules();
+    const { runPipeline } = await setupPipelineWithFakes();
+    await runPipeline({
+      file,
+      config: {},
+      env: {},
+      resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+    });
+
+    const kept = await fsp.readdir(jobsDir).then((entries) => entries.filter((e) => e.endsWith(".job.json")));
+    for (const entry of kept) {
+      const manifest = JSON.parse(await readFile(path.join(jobsDir, entry), "utf8"));
+      expect(manifest.completedChunkIds).not.toContain(chunkId);
+    }
   });
 
   it("re-embeds retained chunks when the adapter cannot refresh metadata", async () => {

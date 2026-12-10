@@ -5,6 +5,7 @@ import { EmbeddingProviderName, VectorDbName } from "../config/schema.js";
 import { AutoEmbedError, ExitCode } from "../errors.js";
 import {
   checkpointJob,
+  forgetCompletedChunks,
   JobSpec,
   loadOrCreateJob,
   removeJob,
@@ -363,9 +364,16 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
     }
     // Chunks a previous run retracted that the current plan no longer produces
     // are deleted: their rows may or may not still exist.
-    const orphanedPending = [...pendingFromLock].filter((id) => !newIds.includes(id));
+    const newIdSet = new Set(newIds);
+    const orphanedPending = [...pendingFromLock].filter((id) => !newIdSet.has(id));
     const toDelete = [...diff.removed, ...orphanedPending];
-    if (toDelete.length > 0) await db.deleteByIds(plan.collection, toDelete);
+    if (toDelete.length > 0) {
+      await db.deleteByIds(plan.collection, toDelete);
+      // A checkpoint that still lists a deleted row would let a later run with
+      // this source resume and skip it, publishing a lockfile entry for a vector
+      // that no longer exists.
+      await forgetCompletedChunks(input.file, toDelete);
+    }
 
     const newLock: Lockfile = {
       version: 1,
