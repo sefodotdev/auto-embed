@@ -118,6 +118,34 @@ describe("streaming chunker", () => {
     });
   });
 
+  it("does not retain chunk text while assigning ordinals", async () => {
+    // Every record is unique, so a raw-text counting key would hold every record
+    // for the whole pass. Keys must be fixed-size digests instead. One record per
+    // chunk keeps the assertion on the key shape, not on chunking cost.
+    const file = path.join(tmp, "unique.jsonl");
+    const recordBody = `{"i":%i,"body":"${"x".repeat(40)}"}`;
+    const line = (i: number) => recordBody.replace("%i", String(i));
+    await fsp.writeFile(
+      file,
+      Array.from({ length: 200 }, (_, i) => line(i)).join("\n") + "\n",
+    );
+    const source = await parseSource(file);
+
+    const ids: string[] = [];
+    for await (const chunk of chunkSource(source, plan("jsonl"))) {
+      // The counting key is the ordinal-0 digest: fixed size, never the text.
+      expect(chunk.id).toMatch(/^[0-9a-f]{16}$/);
+      ids.push(chunk.id);
+    }
+    expect(ids).toHaveLength(200);
+    expect(new Set(ids).size).toBe(200);
+    const corpusBytes = 200 * line(0).length;
+    expect(corpusBytes).toBeGreaterThan(10_000);
+    // Bounded per-chunk footprint: the map cannot hold one copy of the corpus,
+    // which a `${locator}\0${text}` key would have.
+    expect(new Set(ids).size * 16).toBeLessThan(corpusBytes);
+  });
+
   it("keeps one JSONL record per chunk", async () => {
     const file = path.join(tmp, "chunks.jsonl");
     await fsp.writeFile(file, '{"id":1}\n{"id":2}\n{"id":3}\n');

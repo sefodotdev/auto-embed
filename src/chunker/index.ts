@@ -5,6 +5,7 @@ import { separatorsForLanguage } from "./code.js";
 import { splitMarkdownSection } from "./markdown.js";
 import { DEFAULT_SEPARATORS, recursiveSplit, TokenCounter } from "./recursive.js";
 import { countTokensSync, primeTokenizer } from "./tokens.js";
+import { lockfileSourceKey } from "../lockfile.js";
 
 /** Bump on ANY chunker algorithm change. Invalidates all lockfiles. */
 export const CHUNKER_VERSION = "6";
@@ -43,19 +44,32 @@ function structuralLocator(meta: Record<string, unknown>): string {
  * paragraph in different sections, distinct. Any edit elsewhere in the document
  * leaves a chunk's locator and ordinal alone, so its ID survives.
  */
-function createChunkIdFor(): (locator: string, text: string) => string {
+function createChunkIdFor(sourceKey: string): (locator: string, text: string) => string {
+  // Counting keys are the ordinal-0 digest rather than the text itself: a large
+  // JSONL or text source would otherwise keep every chunk's full text reachable
+  // for the whole pass, defeating the streaming memory bound.
   const claimed = new Map<string, number>();
   return (locator, text) => {
-    const key = `${locator}\u0000${text}`;
-    const ordinal = claimed.get(key) ?? 0;
-    claimed.set(key, ordinal + 1);
-    return chunkId(locator, ordinal, text);
+    const base = chunkId(sourceKey, locator, 0, text);
+    const ordinal = claimed.get(base) ?? 0;
+    claimed.set(base, ordinal + 1);
+    return ordinal === 0 ? base : chunkId(sourceKey, locator, ordinal, text);
   };
+}
+
+export interface ChunkSourceOptions {
+  /**
+   * Namespace for chunk IDs; defaults to the cwd-relative source path. It is the
+   * same identity the lockfile is keyed by, so IDs stay stable when the checkout
+   * moves but never collide between two distinct files.
+   */
+  sourceKey?: string;
 }
 
 export async function chunkDocument(
   document: ParsedDocument,
   plan: EmbedPlan,
+  opts: ChunkSourceOptions = {},
 ): Promise<Chunk[]> {
   const out: Chunk[] = [];
   const source: ParsedSource = {
@@ -66,22 +80,24 @@ export async function chunkDocument(
       for (const section of document.sections) yield section;
     },
   };
-  for await (const chunk of chunkSource(source, plan)) out.push(chunk);
+  for await (const chunk of chunkSource(source, plan, opts)) out.push(chunk);
   return out;
 }
 
 export async function* chunkSource(
   source: ParsedSource,
   plan: EmbedPlan,
+  opts: ChunkSourceOptions = {},
 ): AsyncGenerator<Chunk> {
   await primeTokenizer();
   const countTokens = cachedTokenCounter(countTokensSync);
+  const sourceKey = opts.sourceKey ?? lockfileSourceKey(source.sourcePath);
   if (source.mode === "stream-text") {
-    yield* chunkStreamingText(source, plan, countTokens);
+    yield* chunkStreamingText(source, plan, countTokens, sourceKey);
     return;
   }
 
-  const chunkIds = createChunkIdFor();
+  const chunkIds = createChunkIdFor(sourceKey);
   let sectionIndex = 0;
   let chunkIndex = 0;
   for await (const section of source.sections()) {
@@ -112,8 +128,9 @@ async function* chunkStreamingText(
   source: ParsedSource,
   plan: EmbedPlan,
   countTokens: TokenCounter,
+  sourceKey: string,
 ): AsyncGenerator<Chunk> {
-  const chunkIds = createChunkIdFor();
+  const chunkIds = createChunkIdFor(sourceKey);
   let buffer = "";
   let baseMeta: Record<string, unknown> = {};
   let chunkIndex = 0;
@@ -350,17 +367,26 @@ function runRecursive(
 }
 
 /**
- * Deterministic chunk ID: sha256(domain + chunkerVersion + locator + ordinal + text)[:16].
+ * Deterministic chunk ID, and the collection-wide row key:
+ * sha256(domain + chunkerVersion + sourceKey + locator + ordinal + text)[:16].
+ *
  * Content-addressed on top of a structural locator, so an edit re-embeds only the
- * chunks whose text or structure changed, and a moved checkout (or a different
- * document with the same text) does not re-embed anything. Must not depend on
- * Date.now(), Math.random(), the absolute source path, or any other ambient input.
+ * chunks whose text or structure changed and a moved checkout re-embeds nothing.
+ * `sourceKey` is the cwd-relative source path: two different files must never
+ * share an ID, because sharing one would make them overwrite and delete each
+ * other's vectors, while a relative path keeps a relocated checkout identical.
+ * Renaming a file therefore re-embeds it — it is a different source.
+ *
+ * Must not depend on Date.now(), Math.random(), the absolute source path, or any
+ * other ambient input.
  */
-export function chunkId(locator: string, ordinal: number, text: string): string {
+export function chunkId(sourceKey: string, locator: string, ordinal: number, text: string): string {
   const h = crypto.createHash("sha256");
   h.update("auto-embed:chunk:v1");
   h.update("\u0000");
   h.update(CHUNKER_VERSION);
+  h.update("\u0000");
+  h.update(sourceKey);
   h.update("\u0000");
   h.update(locator);
   h.update("\u0000");

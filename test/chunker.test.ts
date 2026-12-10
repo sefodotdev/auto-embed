@@ -1,3 +1,5 @@
+import fsp from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import url from "node:url";
 import { describe, expect, it } from "vitest";
@@ -20,18 +22,19 @@ const here = path.dirname(url.fileURLToPath(import.meta.url));
 const fx = (name: string) => path.join(here, "fixtures", "parsers", name);
 
 describe("chunkId determinism", () => {
-  it("is stable for the same (locator, ordinal, text)", () => {
-    const a = chunkId('header:["Guide"]', 0, "hello world");
-    const b = chunkId('header:["Guide"]', 0, "hello world");
+  it("is stable for the same (source, locator, ordinal, text)", () => {
+    const a = chunkId("guide.md", 'header:["Guide"]', 0, "hello world");
+    const b = chunkId("guide.md", 'header:["Guide"]', 0, "hello world");
     expect(a).toBe(b);
     expect(a).toHaveLength(16);
   });
 
-  it("changes when the locator, ordinal, or text changes", () => {
-    const base = chunkId('header:["Guide"]', 0, "hello world");
-    expect(chunkId('header:["Appendix"]', 0, "hello world")).not.toBe(base);
-    expect(chunkId('header:["Guide"]', 1, "hello world")).not.toBe(base);
-    expect(chunkId('header:["Guide"]', 0, "hello world!")).not.toBe(base);
+  it("changes when the source, locator, ordinal, or text changes", () => {
+    const base = chunkId("guide.md", 'header:["Guide"]', 0, "hello world");
+    expect(chunkId("other.md", 'header:["Guide"]', 0, "hello world")).not.toBe(base);
+    expect(chunkId("guide.md", 'header:["Appendix"]', 0, "hello world")).not.toBe(base);
+    expect(chunkId("guide.md", 'header:["Guide"]', 1, "hello world")).not.toBe(base);
+    expect(chunkId("guide.md", 'header:["Guide"]', 0, "hello world!")).not.toBe(base);
   });
 
   it("uses CHUNKER_VERSION in the hash", () => {
@@ -429,10 +432,23 @@ describe("content-addressed chunk identity", () => {
   });
 
   it("does not depend on where the checkout lives", async () => {
+    // A moved checkout keeps the source's relative path, so its IDs are unchanged.
     const text = doc(sections);
-    const a = await ids("/tmp/p1/guide.md", text);
-    const b = await ids("/tmp/p2/guide.md", text);
-    expect(a).toEqual(b);
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), "auto-embed-move-"));
+    const cwd = process.cwd();
+    try {
+      const collect = async (checkout: string) => {
+        const dir = path.join(root, checkout, "docs");
+        await fsp.mkdir(dir, { recursive: true });
+        await fsp.writeFile(path.join(dir, "guide.md"), text);
+        process.chdir(path.join(root, checkout));
+        return ids("docs/guide.md", text);
+      };
+      expect(await collect("checkout-a")).toEqual(await collect("checkout-b"));
+    } finally {
+      process.chdir(cwd);
+      await fsp.rm(root, { recursive: true, force: true });
+    }
   });
 
   it("distinguishes byte-identical chunks in different sections", async () => {

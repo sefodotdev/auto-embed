@@ -7,8 +7,10 @@ import {
   hashFile,
   Lockfile,
   lockfileExists,
+  legacyLockfilePathFor,
   lockfilePathFor,
   lockfileSourceKey,
+  readLegacyLockfile,
   readLockfile,
   writeLockfile,
 } from "../src/lockfile.js";
@@ -90,6 +92,29 @@ describe("lockfile identity across checkouts", () => {
   it("falls back to the absolute path for a source outside the base directory", () => {
     const outside = path.join(os.tmpdir(), "elsewhere", "guide.md");
     expect(lockfileSourceKey(outside, tmp)).toBe(outside);
+  });
+});
+
+describe("legacy lockfile filename", () => {
+  it("still resolves the pre-relative-key absolute-path name", () => {
+    const source = path.join(tmp, "guide.md");
+    const legacy = legacyLockfilePathFor(source, tmp);
+    expect(legacy).not.toBe(lockfilePathFor(source, tmp));
+    expect(path.dirname(legacy)).toBe(path.join(tmp, ".auto-embed"));
+    expect(path.basename(legacy)).toMatch(/^[0-9a-f]{16}\.lock\.json$/);
+  });
+
+  it("is readable through readLegacyLockfile", async () => {
+    const source = path.join(tmp, "guide.md");
+    await fsp.writeFile(source, "# guide");
+    const legacyPath = legacyLockfilePathFor(source, tmp);
+    await fsp.mkdir(path.dirname(legacyPath), { recursive: true });
+    await fsp.writeFile(legacyPath, JSON.stringify(fakeLock({ sourcePath: source })));
+
+    expect(await readLegacyLockfile(source, tmp)).toMatchObject({ sourcePath: source });
+    // Reading the current (relative-keyed) name stays a miss, so the pipeline
+    // knows it must fall back.
+    expect(await readLockfile(source, tmp)).toBeNull();
   });
 });
 

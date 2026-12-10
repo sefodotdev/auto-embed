@@ -2,6 +2,9 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { hashFile, legacyLockfilePathFor, readLegacyLockfile, readLockfile } from "../src/lockfile.js";
+import { heuristicPlan } from "../src/plan/heuristic.js";
+import { hashPlan } from "../src/plan/schema.js";
 
 let tmp: string;
 let cwd: string;
@@ -24,14 +27,17 @@ interface FakeDB {
   ensureCollection: ReturnType<typeof vi.fn>;
   describeCollection: ReturnType<typeof vi.fn>;
   upsert: ReturnType<typeof vi.fn>;
+  updateMetadata?: ReturnType<typeof vi.fn>;
   deleteByIds: ReturnType<typeof vi.fn>;
   close: ReturnType<typeof vi.fn>;
   upserts: { collection: string; rows: { id: string }[] }[];
+  metadataUpdates: { collection: string; rows: { id: string; meta: Record<string, unknown> }[] }[];
 }
 
-function makeFakeDb(): FakeDB {
+function makeFakeDb(opts: { canUpdateMetadata?: boolean } = {}): FakeDB {
   const upserts: { collection: string; rows: { id: string }[] }[] = [];
-  return {
+  const metadataUpdates: FakeDB["metadataUpdates"] = [];
+  const db: FakeDB = {
     name: "fake-db",
     ensureCollection: vi.fn().mockResolvedValue(undefined),
     describeCollection: vi.fn().mockResolvedValue(null),
@@ -41,14 +47,26 @@ function makeFakeDb(): FakeDB {
     deleteByIds: vi.fn().mockResolvedValue(undefined),
     close: vi.fn().mockResolvedValue(undefined),
     upserts,
+    metadataUpdates,
   };
+  if (opts.canUpdateMetadata !== false) {
+    db.updateMetadata = vi.fn().mockImplementation(
+      async (
+        collection: string,
+        rows: { id: string; meta: Record<string, unknown> }[],
+      ) => {
+        metadataUpdates.push({ collection, rows });
+      },
+    );
+  }
+  return db;
 }
 
 async function setupPipelineWithFakes(
   dim = 4,
-  hooks: { writeLockfile?: () => Promise<string> } = {},
+  hooks: { writeLockfile?: () => Promise<string>; canUpdateMetadata?: boolean } = {},
 ) {
-  const db = makeFakeDb();
+  const db = makeFakeDb({ canUpdateMetadata: hooks.canUpdateMetadata });
   const provider = {
     name: "openai", // must match resolved.provider so the integrity check passes
     defaultModel: "fake-model",
@@ -240,6 +258,11 @@ describe("runPipeline", () => {
     expect(embeddedTexts[0]).toContain("A short inserted section.");
     expect(db.upsert).toHaveBeenCalledTimes(1);
     expect(db.deleteByIds).not.toHaveBeenCalled();
+    // The 12 retained rows shift position, so their payloads are refreshed in
+    // place: one metadata write per shifted chunk, no second embedding.
+    const refreshed = db.metadataUpdates.flatMap((u) => u.rows);
+    expect(refreshed.length).toBeGreaterThan(0);
+    expect(refreshed.every((row) => !embeddedTexts.some((t) => t.includes(row.id)))).toBe(true);
   });
 
   it("re-embeds nothing when sections are only reordered", async () => {
@@ -312,6 +335,220 @@ describe("runPipeline", () => {
     expect(r.kind).toBe("upToDate");
     expect(provider.embed).not.toHaveBeenCalled();
     expect(db.upsert).not.toHaveBeenCalled();
+  });
+
+  it("keeps two files with an identical section in separate rows", async () => {
+    const shared = "# Guide\n\n## Install\n\nRun bun install to fetch the toolchain.\n";
+    const a = path.join(tmp, "alpha.md");
+    const b = path.join(tmp, "beta.md");
+    await fsp.writeFile(a, shared);
+    await fsp.writeFile(b, shared);
+
+    const { runPipeline, db } = await setupPipelineWithFakes();
+    const first = await runPipeline({
+      file: "alpha.md",
+      config: {},
+      env: {},
+      resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+    });
+    const second = await runPipeline({
+      file: "beta.md",
+      config: {},
+      env: {},
+      resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+    });
+
+    expect(first.kind).toBe("embedded");
+    expect(second.kind).toBe("embedded");
+    const ids = db.upserts.flatMap((u) => u.rows.map((r) => r.id));
+    expect(ids).toHaveLength(2);
+    expect(new Set(ids).size).toBe(2);
+  });
+
+  it("deletes only its own rows when a shared section changes in one file", async () => {
+    const shared = "# Guide\n\n## Install\n\nRun bun install to fetch the toolchain.\n";
+    const a = path.join(tmp, "alpha.md");
+    const b = path.join(tmp, "beta.md");
+    await fsp.writeFile(a, shared);
+    await fsp.writeFile(b, shared);
+    {
+      const { runPipeline } = await setupPipelineWithFakes();
+      for (const file of ["alpha.md", "beta.md"]) {
+        await runPipeline({
+          file,
+          config: {},
+          env: {},
+          resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+        });
+      }
+    }
+
+    await fsp.writeFile(a, `${shared}\nAlso install the CLI shim.\n`);
+    vi.resetModules();
+    const { runPipeline, db } = await setupPipelineWithFakes();
+    await runPipeline({
+      file: "alpha.md",
+      config: {},
+      env: {},
+      resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+    });
+
+    // beta.md's row survives: only the stale alpha.md row is deleted.
+    const deleted = db.deleteByIds.mock.calls.flatMap((c) => c[1] as string[]);
+    expect(deleted).toHaveLength(1);
+    expect(deleted[0]).toMatch(/^[0-9a-f]{16}$/);
+  });
+
+  it("migrates a legacy absolute-path lockfile and deletes its stale rows", async () => {
+    const source = path.join(tmp, "guide.md");
+    await fsp.writeFile(source, "# Guide\n\nKubernetes schedules containers.\n");
+
+    // Simulate an install from before the relative-key change: the lockfile is
+    // named from the absolute path and its chunks come from the old hash.
+    const legacyPath = legacyLockfilePathFor(source, tmp);
+    await fsp.mkdir(path.dirname(legacyPath), { recursive: true });
+    await fsp.writeFile(
+      legacyPath,
+      JSON.stringify({
+        version: 1,
+        sourcePath: source,
+        sourceHash: await hashFile(source),
+        chunkerVersion: "5",
+        embeddingProvider: "openai",
+        embeddingModel: "fake-model",
+        dimensions: 4,
+        collection: "guide",
+        vectorDb: "chroma",
+        planHash: hashPlan(
+          heuristicPlan({ sourcePath: source, embeddingModel: "fake-model" }),
+        ),
+        chunks: [{ id: "0123456789abcdef", meta: {} }],
+        timestamp: "2026-01-01T00:00:00.000Z",
+      }),
+    );
+
+    const { runPipeline, provider, db } = await setupPipelineWithFakes();
+    const r = await runPipeline({
+      file: "guide.md",
+      config: {},
+      env: {},
+      resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+    });
+
+    // The old rows must actually go away, not be orphaned by the rename.
+    expect(r.kind).toBe("embedded");
+    if (r.kind !== "embedded") throw new Error("type guard");
+    expect(provider.embed).toHaveBeenCalled();
+    expect(r.removedCount).toBe(1);
+    expect(db.deleteByIds).toHaveBeenCalledWith(expect.any(String), ["0123456789abcdef"]);
+    // The legacy filename is retired so the next run is idempotent again.
+    expect(await readLockfile(source, tmp)).not.toBeNull();
+    expect(await readLegacyLockfile(source, tmp)).toBeNull();
+  });
+
+  it("refreshes a retained chunk's shifted metadata without re-embedding it", async () => {
+    const file = path.join(tmp, "guide.md");
+    const sections = Array.from(
+      { length: 6 },
+      (_, i) =>
+        `## Section ${i + 1}\n\nParagraph ${i + 1} is long enough to stand alone as a chunk ` +
+        `with a follow-up sentence of its own.`,
+    );
+    const doc = (bodies: string[]) => `# Guide\n\n${bodies.join("\n\n")}\n`;
+    await fsp.writeFile(file, doc(sections));
+    {
+      const { runPipeline } = await setupPipelineWithFakes();
+      await runPipeline({
+        file,
+        config: {},
+        env: {},
+        resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+      });
+    }
+    const before = await readLockfile(file, tmp);
+    const ingested = new Map(before!.chunks.map((c) => [c.id, c.meta]));
+
+    // Insert above every existing section, so each retained chunk's position
+    // counters shift while its text does not.
+    await fsp.writeFile(
+      file,
+      doc([sections[0]!, "## Inserted\n\nA new section appears here.", ...sections.slice(1)]),
+    );
+    vi.resetModules();
+    const { runPipeline, provider, db } = await setupPipelineWithFakes();
+    const r = await runPipeline({
+      file,
+      config: {},
+      env: {},
+      resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+    });
+
+    expect(r.kind).toBe("embedded");
+    if (r.kind !== "embedded") throw new Error("type guard");
+    expect(r.keptCount).toBe(sections.length);
+    // Only the inserted section was embedded; the retained ones only moved.
+    const embeddedTexts = provider.embed.mock.calls.flatMap((c) => c[0] as string[]);
+    expect(embeddedTexts).toHaveLength(1);
+
+    // Their payloads were refreshed in place, so the database is not stale and
+    // the lockfile agrees with it. The first section keeps index 0; the rest shift
+    // by one, so exactly those get a metadata write.
+    const refreshed = db.metadataUpdates.flatMap((u) => u.rows);
+    expect(refreshed).toHaveLength(sections.length - 1);
+    expect(db.upsert).toHaveBeenCalledTimes(1);
+
+    const after = await readLockfile(file, tmp);
+    for (const chunk of after!.chunks) {
+      const was = ingested.get(chunk.id);
+      if (!was) continue;
+      if (was.sectionIndex === chunk.meta.sectionIndex) {
+        expect(refreshed.some((row) => row.id === chunk.id)).toBe(false);
+        continue;
+      }
+      expect(chunk.meta).toEqual(refreshed.find((row) => row.id === chunk.id)!.meta);
+    }
+  });
+
+  it("re-embeds retained chunks when the adapter cannot refresh metadata", async () => {
+    const file = path.join(tmp, "guide.md");
+    const sections = Array.from(
+      { length: 4 },
+      (_, i) =>
+        `## Section ${i + 1}\n\nParagraph ${i + 1} is long enough to stand alone as a chunk ` +
+        `with a follow-up sentence of its own.`,
+    );
+    const doc = (bodies: string[]) => `# Guide\n\n${bodies.join("\n\n")}\n`;
+    await fsp.writeFile(file, doc(sections));
+    {
+      const { runPipeline } = await setupPipelineWithFakes();
+      await runPipeline({
+        file,
+        config: {},
+        env: {},
+        resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+      });
+    }
+
+    await fsp.writeFile(
+      file,
+      doc([sections[0]!, "## Inserted\n\nA new section appears here.", ...sections.slice(1)]),
+    );
+    vi.resetModules();
+    const { runPipeline, provider, db } = await setupPipelineWithFakes(4, {
+      canUpdateMetadata: false,
+    });
+    await runPipeline({
+      file,
+      config: {},
+      env: {},
+      resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+    });
+
+    // No metadata channel, so the shifted chunks are rewritten instead of left
+    // with stale position counters.
+    const embeddedTexts = provider.embed.mock.calls.flatMap((c) => c[0] as string[]);
+    expect(embeddedTexts.length).toBeGreaterThan(1);
+    expect(db.metadataUpdates).toHaveLength(0);
   });
 
   it("refuses to mix dimensions when the model dim changes", async () => {

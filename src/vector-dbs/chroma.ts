@@ -22,6 +22,8 @@ interface ChromaCollection {
     metadatas?: Record<string, unknown>[];
     documents?: string[];
   }): Promise<unknown>;
+  /** Rewrites metadata for existing ids without touching embeddings/documents. */
+  update(args: { ids: string[]; metadatas?: Record<string, unknown>[] }): Promise<unknown>;
   delete(args: { ids: string[] }): Promise<unknown>;
   count(): Promise<number>;
 }
@@ -210,6 +212,28 @@ class ChromaAdapter implements VectorDB {
     } catch (err) {
       throw new AutoEmbedError(
         `chroma: upsert failed: ${(err as Error).message}`,
+        ExitCode.VectorDb,
+      );
+    }
+  }
+
+  async updateMetadata(
+    collection: string,
+    rows: ReadonlyArray<{ id: string; meta: Record<string, unknown> }>,
+  ): Promise<void> {
+    if (rows.length === 0) return;
+    const client = await this.ensureClient();
+    try {
+      const coll = await client.getCollection({ name: collection, embeddingFunction: null });
+      await coll.update({
+        ids: rows.map((r) => r.id),
+        metadatas: rows.map((r) => sanitizeMeta(r.meta)),
+      });
+    } catch (err) {
+      const msg = (err as Error).message ?? "";
+      if (isChromaNotFound(err)) return;
+      throw new AutoEmbedError(
+        `chroma: metadata update failed: ${msg}`,
         ExitCode.VectorDb,
       );
     }

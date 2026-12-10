@@ -175,6 +175,30 @@ class PgvectorAdapter implements VectorDB {
     }
   }
 
+  async updateMetadata(
+    collection: string,
+    rows: ReadonlyArray<{ id: string; meta: Record<string, unknown> }>,
+  ): Promise<void> {
+    if (rows.length === 0) return;
+    const table = quoteIdent(collection);
+    const c = await this.client();
+    // One statement per row keeps the metadata jsonb cast unambiguous; these are
+    // only the chunks whose payload actually changed.
+    try {
+      for (const row of rows) {
+        await c.query(`UPDATE ${table} SET metadata = $2::jsonb WHERE id = $1`, [
+          row.id,
+          JSON.stringify(row.meta),
+        ]);
+      }
+    } catch (err) {
+      throw new AutoEmbedError(
+        `pgvector: metadata update failed: ${(err as Error).message}`,
+        ExitCode.VectorDb,
+      );
+    }
+  }
+
   async deleteByIds(collection: string, ids: string[]): Promise<void> {
     if (ids.length === 0) return;
     const table = quoteIdent(collection);
