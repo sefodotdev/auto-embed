@@ -28,10 +28,15 @@ one re-embed (see Breaking).
   collection or vector DB (a source synced to A and then to B previews as
   `updated` under A, matching the real run) and predicts the integrity refusal
   (exit `5`) the real run would hit instead of reporting the source as merely
-  `updated`. A first `--prune` run without a manifest refuses instead of
-  guessing, a run with no collection name refuses, and an existing empty directory
-  is a legal sync source so the last deleted document can still be pruned. See
-  [`docs/sync.md`](./docs/sync.md).
+  `updated`. Two previews remain approximate, both narrow. When the preview treats
+  a source as retargeted it skips the integrity check while the real run still
+  applies it, so a source whose lockfile also names another collection (including
+  a `1.2.x` legacy lock) can preview as an add where the real run exits `5`. And a
+  deletion count derived from a manifest entry that disagrees with the source's
+  lockfile can under-report the rows the real run removes. A first `--prune` run
+  without a manifest refuses instead of guessing, a run with no collection name
+  refuses, and an existing empty directory is a legal sync source so the last
+  deleted document can still be pruned. See [`docs/sync.md`](./docs/sync.md).
 - **`--prune-orphans`.** Deleting a manifest leaves its vectors behind, unnamed by
   anything on disk. This scans the collection, keeps every row the resulting
   manifest claims and deletes the rest, reporting them grouped by source path.
@@ -59,7 +64,9 @@ one re-embed (see Breaking).
   unstructured sources fall back to a single `block` locator. The absolute source
   path and the document-wide chunk index are gone from the hash. Inserting a
   markdown section re-embeds that section instead of everything after it,
-  reordering sections costs zero provider calls, and the same bytes at a different
+  reordering sections that keep their own text costs zero provider calls (text
+  that moves between sections — a preamble absorbed by whichever section now
+  follows it — is new text and is embedded), and the same bytes at a different
   checkout path produce the same IDs.
 - **CSV rows and JSONL lines are content-addressed too.** A record has no
   structure beyond itself, so it now contributes the constant `record` locator and
@@ -142,9 +149,14 @@ one re-embed (see Breaking).
   old lock's chunks as already present: it refreshed metadata for rows that
   collection did not hold, wrote a lockfile claiming them, and a later run
   returned up-to-date with an empty collection. A run whose lockfile names another
-  collection or vector DB now re-embeds every chunk and replaces the destination's
-  rows. Retirement and `pending` are derived only when the lock's target matches
-  the run's, so a stale key in another collection can no longer delete a row here.
+  collection now re-embeds every chunk and replaces the destination's rows.
+  Retirement and `pending` are derived only when the lock's target matches the
+  run's, so a stale key in another collection can no longer delete a row here.
+  One case is still open: changing only the vector DB while the collection name
+  stays the same — a direct `embed` at Chroma and then at pgvector on unchanged
+  bytes — is reported `up to date` by the no-work fast path, which returns before
+  the target check, so nothing is written to the second database. Point at a
+  differently named collection, or run the second target once with `--force`.
 - **A pruned source's lockfile is dropped with its vectors**, so re-adding the file
   re-embeds instead of trusting state whose rows were just deleted; and a
   checkpoint whose job has been deleted no longer lets a resumed run skip a row
@@ -162,8 +174,13 @@ one re-embed (see Breaking).
   only when the upgrade runs from the checkout's original path: the legacy lockfile
   name is derived from the **absolute** source path, so a checkout moved before
   upgrading does not find it, has no old chunk IDs to retire, and leaves the
-  `1.2.x` rows in the collection for you to delete by hand (or remove by pointing
-  `--prune-orphans` at it).
+  `1.2.x` rows in the collection for you to delete by hand. `--prune-orphans` also
+  reaches them, but it deletes every row in the collection that the resulting
+  manifest does not claim — including rows written by another source or another
+  application that shares that collection. Confirm the collection holds nothing
+  else you need before using it. A source you had already retargeted under `1.2.x`
+  (embedded into A and then B) leaves rows in A too, and the upgrade only retires
+  the ones its lockfile still names, so A needs the same cleanup.
 - **`--yes` / `-y` is removed** from `embed` and `sync`. It was parsed but never
   read — the CLI is already non-interactive in pipes and CI — so passing it is now
   an unknown-option error.
