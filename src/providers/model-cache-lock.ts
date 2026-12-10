@@ -51,6 +51,15 @@ const DEFAULT_POLL_MS = 250;
 /** An empty lease is mid-handshake for this long before it counts as abandoned. */
 const HANDSHAKE_MS = 5_000;
 const UNWRITABLE_CACHE_CODES = new Set(["EACCES", "EPERM", "EROFS", "ENOTDIR"]);
+/**
+ * How many times a refused lease read is retried before it is reported as a real
+ * failure. Such a refusal is not a read-only cache: the lease directory is
+ * churned by every waiter, and on Windows a name another holder has just
+ * unlinked stays delete-pending while a handle on it is still open, so
+ * `readdir` still lists it while every open of it fails with EACCES for a few
+ * milliseconds.
+ */
+const UNWRITABLE_RETRY_ATTEMPTS = 4;
 
 function leasePrefix(fastembedKey: string): string {
   return `${fastembedKey.replace(/[^a-zA-Z0-9._-]/g, "_")}.lease.`;
@@ -122,6 +131,28 @@ function leaseTenure(lease: Lease, now: number): number {
 /** Only a missing file means "no lease"; any other errno is a real failure. */
 function isMissing(err: unknown): boolean {
   return (err as NodeJS.ErrnoException)?.code === "ENOENT";
+}
+
+/**
+ * Whether a throwaway name can be created in the bookkeeping directory. A lease
+ * that cannot be read is not the same answer as a cache that cannot be written:
+ * on Windows a name another holder has just unlinked stays delete-pending while
+ * a handle on it is still open, so `readdir` lists it while every open of it is
+ * refused with EACCES, and the directory itself is perfectly writable. Only a
+ * cache that refuses this probe may be entered without the lock.
+ */
+async function cacheIsWritable(dir: string): Promise<boolean> {
+  const probe = path.join(dir, `.probe-${process.pid}-${randomUUID().slice(0, 8)}`);
+  try {
+    await fsp.mkdir(dir, { recursive: true });
+    const handle = await fsp.open(probe, "wx");
+    await handle.close();
+    return true;
+  } catch {
+    return false;
+  } finally {
+    await fsp.rm(probe, { force: true }).catch(() => {});
+  }
 }
 
 async function readLease(filePath: string, epoch: number): Promise<Lease | undefined> {
@@ -343,15 +374,41 @@ export async function acquireModelCacheLock(
   let overrode = false;
   const myPath = () => leasePath(lockDir, prefix, myEpoch);
   let myEpoch = 0;
+  let unwritableReadings = 0;
+
+  /**
+   * What an errno from the bookkeeping means: wait and look again, give up on the
+   * lock for this run, or report it. Anything that is not a writability code is a
+   * real failure, and is rethrown rather than read as "nobody else is here".
+   *
+   * A cache that refuses the write probe is genuinely unusable, and going on
+   * without the lock cannot admit a second download because no holder could be
+   * downloading into it either. A cache that takes the probe has only refused one
+   * lease, which on Windows is what a name the last holder unlinked and has not
+   * finished deleting does: that is retried, and then reported — never turned
+   * into a grant beside a holder that may still be live.
+   */
+  const bookkeepingFailure = async (err: unknown): Promise<"retry" | "unusable"> => {
+    const code = (err as NodeJS.ErrnoException).code ?? "";
+    if (!UNWRITABLE_CACHE_CODES.has(code)) throw err;
+    if (!(await cacheIsWritable(lockDir))) {
+      log.debug(`model cache ${cacheDir} is not writable (${code}); continuing without the lock`);
+      return "unusable";
+    }
+    unwritableReadings += 1;
+    if (unwritableReadings < UNWRITABLE_RETRY_ATTEMPTS) {
+      await sleep(pollMs);
+      return "retry";
+    }
+    throw err;
+  };
 
   for (;;) {
     let leases: Lease[];
     try {
       leases = await listLeases(lockDir, prefix);
     } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code ?? "";
-      if (!UNWRITABLE_CACHE_CODES.has(code)) throw err;
-      log.debug(`model cache ${cacheDir} is not readable (${code}); continuing without the lock`);
+      if ((await bookkeepingFailure(err)) === "retry") continue;
       return NO_LOCK;
     }
 
@@ -367,10 +424,11 @@ export async function acquireModelCacheLock(
           await sleep(pollMs);
           continue;
         }
+        // A claim that lands clears the slate: only failures that keep the
+        // bookkeeping unusable from one attempt to the next add up.
+        unwritableReadings = 0;
       } catch (err) {
-        const code = (err as NodeJS.ErrnoException).code ?? "";
-        if (!UNWRITABLE_CACHE_CODES.has(code)) throw err;
-        log.debug(`model cache ${cacheDir} is not writable (${code}); continuing without the lock`);
+        if ((await bookkeepingFailure(err)) === "retry") continue;
         return NO_LOCK;
       }
 
@@ -387,7 +445,14 @@ export async function acquireModelCacheLock(
         // handshake window another process can prune our empty epoch and take
         // the same number, and the lease on disk at `epoch` is then its. Only
         // our token there proves the epoch is ours.
+        //
+        // The listing itself can be the unreliable one, missing the file we just
+        // wrote. A read of that one path settles it and cannot be wrong: it
+        // deletes a lease carrying our token, which a stale listing would
+        // otherwise strand on disk naming our own live pid and hold this process
+        // and every other for the whole waitMs, and it leaves a rival's alone.
         if (listed.find((lease) => lease.epoch === epoch)?.holder?.token !== holder.token) {
+          await removeOwnLease(lockDir, prefix, epoch, holder);
           await sleep(pollMs);
           continue;
         }
@@ -398,9 +463,7 @@ export async function acquireModelCacheLock(
         // The directory listing failed, but our own file may still be readable,
         // and it carries our pid: delete it only if the token proves it is ours.
         await removeOwnLease(lockDir, prefix, epoch, holder);
-        const code = (err as NodeJS.ErrnoException).code ?? "";
-        if (!UNWRITABLE_CACHE_CODES.has(code)) throw err;
-        log.debug(`model cache ${cacheDir} is not readable (${code}); continuing without the lock`);
+        if ((await bookkeepingFailure(err)) === "retry") continue;
         return NO_LOCK;
       }
       if (others.length > 0) {
@@ -442,9 +505,7 @@ export async function acquireModelCacheLock(
             listed = await listLeases(lockDir, prefix);
           } catch (err) {
             await removeOwnLease(lockDir, prefix, epoch, holder);
-            const code = (err as NodeJS.ErrnoException).code ?? "";
-            if (!UNWRITABLE_CACHE_CODES.has(code)) throw err;
-            log.debug(`model cache ${cacheDir} is not readable (${code}); continuing without the lock`);
+            if ((await bookkeepingFailure(err)) === "retry") continue;
             return NO_LOCK;
           }
           // Our write can land in an unlinked inode here too, so only our token
