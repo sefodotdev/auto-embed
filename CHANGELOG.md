@@ -77,11 +77,12 @@ one re-embed (see Breaking).
   wearing the removed record's ID — but the bytes and vectors are identical, so
   nothing is re-embedded.
 - **Lockfiles are keyed by the cwd-relative source path** and persist that relative
-  path, so a moved checkout or a fresh clone with the same layout keeps its
-  idempotency state. A lockfile written under the old absolute-path name is read
-  on first access, its chunk IDs are retired after the replacements land, and the
-  legacy file is removed. Sources outside the working directory still key on the
-  absolute path.
+  path, so a moved checkout keeps its idempotency state. A fresh clone keeps it only
+  if the lockfiles travel with it — they are ignored by default, and a clone without
+  them re-embeds. A lockfile written under the old absolute-path name is read on
+  first access, its chunk IDs are retired after the replacements land, and the legacy
+  file is removed. Sources outside the working directory still key on the absolute
+  path.
 - **Chunk diffing is set-based.** The pipeline chooses what to embed and takes the
   `up to date` shortcut by set membership rather than by position, so an unchanged
   chunk keeps its row regardless of where it moved in the document.
@@ -91,13 +92,15 @@ one re-embed (see Breaking).
   without paying for an embedding, and re-embedded on adapters that cannot. Chroma
   validates every write against the server's `max_batch_size`, so a refresh
   covering a whole document is sent in chunks.
-- **A row that lost a metadata key is replaced, not merged over.** Chroma, Qdrant
-  and Pinecone merge payload keys on upsert and update, so a key a new plan no
-  longer emits would survive on the stored row and disagree with the lockfile.
-  Such a row is now deleted and re-upserted, and the lockfile records a `pending`
-  list of IDs whose payload is mid-replacement so a run that dies between the
-  delete and the upsert re-embeds instead of reporting the chunk unchanged. The
-  "up to date" fast path refuses while a replacement is outstanding.
+- **A row that lost a metadata key is replaced, not merged over.** Several adapters
+  merge payload keys instead of replacing the stored payload, so a key a new plan no
+  longer emits would survive on the stored row and disagree with the lockfile. Which
+  adapters merge, and on which call, is in each adapter's page under
+  [`docs/vector-dbs/`](./docs/vector-dbs/). Such a row is now deleted and
+  re-upserted, and the lockfile records a `pending` list of IDs whose payload is
+  mid-replacement so a run that dies between the delete and the upsert re-embeds
+  instead of reporting the chunk unchanged. The "up to date" fast path refuses while
+  a replacement is outstanding.
 - **`fastembed` moved from 2.1.x to `^3.0.0`.** fastembed 2.1.x downloaded model
   tarballs from `storage.googleapis.com/qdrant-fastembed`, which now returns 403
   AccessDenied; `--local` died with `TAR_BAD_ARCHIVE` on a fresh install. fastembed
