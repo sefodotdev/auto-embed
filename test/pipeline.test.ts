@@ -42,10 +42,10 @@ interface FakeDB {
   writes: { op: "upsert" | "update" | "delete"; ids: string[] }[];
 }
 
-function makeFakeDb(opts: { canUpdateMetadata?: boolean } = {}): FakeDB {
+function makeFakeDb(opts: { canUpdateMetadata?: boolean; stored?: Map<string, Record<string, unknown>> } = {}): FakeDB {
   const upserts: { collection: string; rows: { id: string }[] }[] = [];
   const metadataUpdates: FakeDB["metadataUpdates"] = [];
-  const stored = new Map<string, Record<string, unknown>>();
+  const stored = opts.stored ?? new Map<string, Record<string, unknown>>();
   const writes: FakeDB["writes"] = [];
   const db: FakeDB = {
     name: "fake-db",
@@ -90,9 +90,14 @@ function makeFakeDb(opts: { canUpdateMetadata?: boolean } = {}): FakeDB {
 
 async function setupPipelineWithFakes(
   dim = 4,
-  hooks: { writeLockfile?: () => Promise<string>; canUpdateMetadata?: boolean } = {},
+  hooks: {
+    writeLockfile?: () => Promise<string>;
+    canUpdateMetadata?: boolean;
+    /** Rows the collection already holds, so a second run sees the first one's data. */
+    stored?: Map<string, Record<string, unknown>>;
+  } = {},
 ) {
-  const db = makeFakeDb({ canUpdateMetadata: hooks.canUpdateMetadata });
+  const db = makeFakeDb({ canUpdateMetadata: hooks.canUpdateMetadata, stored: hooks.stored });
   const provider = {
     name: "openai", // must match resolved.provider so the integrity check passes
     defaultModel: "fake-model",
@@ -582,6 +587,7 @@ describe("runPipeline", () => {
   it("drops a retired metadata key by deleting then re-upserting the chunk", async () => {
     const file = path.join(tmp, "doc.md");
     await fsp.writeFile(file, "# Guide\n\nKubernetes schedules containers in a cluster.\n");
+    const rows = new Map<string, Record<string, unknown>>();
     {
       const { runPipeline, db } = await setupPipelineWithFakes();
       await runPipeline({
@@ -593,13 +599,17 @@ describe("runPipeline", () => {
       });
       const [id] = [...db.stored.keys()];
       expect(db.stored.get(id!)!.owner).toBe("ada");
+      // Carry the row into the next run: the collection keeps its state between
+      // runs, and an empty fake would pass whether or not the delete happened.
+      for (const [rowId, meta] of db.stored) rows.set(rowId, { ...meta });
     }
 
     // Same text and chunker version, so the ID survives; `owner` disappears from
     // the plan. The fake DB merges payload keys on upsert and update exactly like
     // Chroma does, so only a delete followed by an upsert can remove the key.
     vi.resetModules();
-    const { runPipeline, provider, db } = await setupPipelineWithFakes();
+    const { runPipeline, provider, db } = await setupPipelineWithFakes(4, { stored: rows });
+    expect([...db.stored.values()][0]).toHaveProperty("owner");
     const r = await runPipeline({
       file,
       config: {},
@@ -658,6 +668,45 @@ describe("runPipeline", () => {
     for (const chunk of lock?.chunks ?? []) {
       expect(db.stored.has(chunk.id)).toBe(true);
     }
+    expect(lock?.chunks ?? []).toHaveLength(0);
+  });
+
+  it("stops vouching for a row whose delete lands but never comes back", async () => {
+    const file = path.join(tmp, "doc.md");
+    await fsp.writeFile(file, "# Guide\n\nKubernetes schedules containers in a cluster.\n");
+    const rows = new Map<string, Record<string, unknown>>();
+    {
+      const { runPipeline, db } = await setupPipelineWithFakes();
+      await runPipeline({
+        file,
+        config: {},
+        env: {},
+        resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+        overrides: { metadata: { owner: "ada" } },
+      });
+      for (const [rowId, meta] of db.stored) rows.set(rowId, { ...meta });
+    }
+
+    // The delete reaches the server and is applied, then the call throws: a
+    // dropped connection after the write. The row is gone and the process never
+    // hears about it, so the lockfile must already have stopped listing it.
+    vi.resetModules();
+    const { runPipeline, db } = await setupPipelineWithFakes(4, { stored: rows });
+    db.deleteByIds.mockImplementationOnce(async (_collection: string, ids: string[]) => {
+      for (const id of ids) db.stored.delete(id);
+      throw new Error("connection reset after delete");
+    });
+    await expect(
+      runPipeline({
+        file,
+        config: {},
+        env: {},
+        resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+      }),
+    ).rejects.toThrow(/connection reset after delete/);
+
+    const lock = await readLockfile(file);
+    expect(db.stored.size).toBe(0);
     expect(lock?.chunks ?? []).toHaveLength(0);
   });
 
