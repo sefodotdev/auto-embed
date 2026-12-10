@@ -12,6 +12,7 @@ import {
 } from "../src/interactive/driver.js";
 import { collectInputs } from "../src/interactive/inputs.js";
 import {
+  _internal,
   equivalentCommand,
   runNewWorkflow,
 } from "../src/interactive/workflow.js";
@@ -174,6 +175,7 @@ describe("interactive workflow", () => {
       model: "text-embedding-3-small",
       db: "pinecone",
       collection: "team handbook",
+      collectionExplicit: true,
       planMode: "heuristic",
       metadata: { owner: "docs team" },
       output: "build/vectors.jsonl",
@@ -187,6 +189,32 @@ describe("interactive workflow", () => {
     expect(command).toContain("--out-vectors build/vectors.jsonl");
     expect(command).toContain("'team handbook'");
     expect(command).not.toMatch(/api.?key|secret|sk-/i);
+  });
+
+  it("does not pass a stored default collection as an explicit flag", () => {
+    const draft: WorkflowDraft = {
+      result: "embed",
+      inputs: [{ kind: "file", label: "docs/a.md" }],
+      resolvedFiles: ["/repo/docs/a.md"],
+      provider: "openai",
+      model: "text-embedding-3-small",
+      db: "chroma",
+      collection: "handbook",
+      planMode: "file",
+      planPath: "plan.json",
+      metadata: {},
+      force: false,
+      local: false,
+    };
+
+    expect(_internal.toWorkflowOptions(draft).collectionFromDefaults).toBe(true);
+    expect(equivalentCommand(draft)).not.toContain("--collection");
+
+    const typed = _internal.toWorkflowOptions({ ...draft, collectionExplicit: true });
+    expect(typed.collectionFromDefaults).toBe(false);
+    expect(equivalentCommand({ ...draft, collectionExplicit: true })).toContain(
+      "--collection handbook",
+    );
   });
 });
 

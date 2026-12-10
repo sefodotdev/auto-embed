@@ -26,6 +26,8 @@ export interface WorkflowDraft {
   model?: string;
   db?: VectorDbName;
   collection?: string;
+  /** True when the operator typed the collection, false when it came from config. */
+  collectionExplicit?: boolean;
   planMode: PlanMode;
   planPath?: string;
   splitter?: SplitterName;
