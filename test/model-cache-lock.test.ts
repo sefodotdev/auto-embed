@@ -150,7 +150,7 @@ describe("model cache lock", () => {
     await lock.release();
   });
 
-  it("leaves a live local holder alone however old its heartbeat looks", async () => {
+  it("leaves a live holder alone however old its lease file looks", async () => {
     const livePath = await writeLease(1, { pid: process.pid, host: os.hostname(), token: "live" });
     const old = new Date(Date.now() - 10 * 60_000);
     await fsp.utimes(livePath, old, old);
@@ -158,7 +158,6 @@ describe("model cache lock", () => {
     let done = false;
     const pending = acquireModelCacheLock(cacheDir, KEY, {
       pollMs: 5,
-      staleMs: 1_000,
       waitMs: 30_000,
     }).then((lock) => {
       done = true;
@@ -174,12 +173,14 @@ describe("model cache lock", () => {
     await lock.release();
   });
 
-  it("outranks a lease from another host once its heartbeat goes quiet", async () => {
-    const remotePath = await writeLease(1, { pid: process.pid, host: "some-other-machine", token: "remote" });
-    const old = new Date(Date.now() - 10 * 60_000);
-    await fsp.utimes(remotePath, old, old);
+  it("does not wait for a lease taken on another machine", async () => {
+    // Coordination is single-machine: there is no way to ask a holder elsewhere
+    // whether it is alive, so its lease is not waited for. The pid here names a
+    // process that *is* running on this host, which the old heartbeat rule would
+    // have blocked behind while its mtime stayed fresh.
+    await writeLease(1, { pid: process.pid, host: "some-other-machine", token: "remote" });
 
-    const lock = await acquireModelCacheLock(cacheDir, KEY, { pollMs: 5, staleMs: 1_000, waitMs: 30_000 });
+    const lock = await acquireModelCacheLock(cacheDir, KEY, { pollMs: 5, waitMs: 30_000 });
     expect(await readLeases()).toContainEqual(expect.objectContaining({ epoch: 2, pid: process.pid }));
     await lock.release();
   });
@@ -192,16 +193,6 @@ describe("model cache lock", () => {
     expect(leases.at(-1)).toMatchObject({ epoch: 2, pid: process.pid });
     // The stuck holder's lease is left in place: only its owner may remove it.
     expect(leases[0]).toMatchObject({ epoch: 1, token: "stuck" });
-    await lock.release();
-  });
-
-  it("refreshes its lease while held so waiters on other hosts do not outrank it", async () => {
-    const lock = await acquireModelCacheLock(cacheDir, KEY, { heartbeatMs: 10 });
-    const myPath = path.join(paths().lockDir, `${paths().leasePrefix}1`);
-    const before = (await fsp.stat(myPath)).mtimeMs;
-    await new Promise((resolve) => setTimeout(resolve, 60));
-    const after = (await fsp.stat(myPath)).mtimeMs;
-    expect(after).toBeGreaterThan(before);
     await lock.release();
   });
 
@@ -486,109 +477,12 @@ describe("model cache lock", () => {
     expect(await readLeases()).toEqual([expect.objectContaining({ epoch: 1, token: "dead" })]);
   });
 
-  it("does not unlink a lease a rival claimed while it was releasing", async () => {
-    // Release must not be a read-then-unlink: the number can be pruned and
-    // re-claimed between the token check and the unlink, and the file that lands
-    // under the unlink is then the rival's live lease.
+  it("leaves a lease whose token is not ours", async () => {
+    // An overridden holder must not delete the successor that replaced it. On one
+    // machine that successor cannot take our number while we are alive, so this is
+    // the guard that matters rather than a protocol of its own.
     const lock = await acquireModelCacheLock(cacheDir, KEY, { pollMs: 5, waitMs: 1_000 });
     const ourPath = path.join(paths().lockDir, `${paths().leasePrefix}1`);
-    const rivalBody = JSON.stringify({
-      pid: process.pid,
-      host: os.hostname(),
-      startedAt: new Date().toISOString(),
-      token: "RIVAL",
-    });
-
-    const realReadFile = fsp.readFile;
-    let swapped = false;
-    const spy = vi.spyOn(fsp, "readFile").mockImplementation(async (...args: any[]) => {
-      const out = await (realReadFile as any)(...args);
-      if (!swapped && String(args[0]) === ourPath) {
-        swapped = true;
-        await fsp.writeFile(ourPath, rivalBody);
-      }
-      return out;
-    });
-    try {
-      await lock.release();
-    } finally {
-      spy.mockRestore();
-    }
-
-    const raw = await fsp.readFile(ourPath, "utf8").catch(() => null);
-    expect(raw).not.toBeNull();
-    expect(JSON.parse(raw!).token).toBe("RIVAL");
-  });
-
-  it("retries the read after moving the lease aside instead of restoring it", async () => {
-    // One EIO on the post-rename read must not be read as "a rival owns this":
-    // restoring our own lease on a guess puts a lease naming our pid back under
-    // the live number, and release() has already stopped the heartbeat.
-    const lock = await acquireModelCacheLock(cacheDir, KEY, { pollMs: 5, waitMs: 1_000 });
-
-    const realReadFile = fsp.readFile;
-    let failures = 0;
-    const spy = vi.spyOn(fsp, "readFile").mockImplementation(async (...args: any[]) => {
-      if (String(args[0]).includes(".releasing") && failures === 0) {
-        failures += 1;
-        throw Object.assign(new Error("EIO"), { code: "EIO" });
-      }
-      return (realReadFile as any)(...args);
-    });
-    try {
-      await lock.release();
-    } finally {
-      spy.mockRestore();
-    }
-
-    expect(failures).toBe(1);
-    expect(await leaseFiles()).toEqual([]);
-    const names = await fsp.readdir(paths().lockDir).catch(() => [] as string[]);
-    expect(names.filter((name) => name.includes(".releasing"))).toEqual([]);
-  });
-
-  it("removes an unidentifiable lease once reads recover, without blocking release", async () => {
-    // The foreground attempts are bounded, so something has to finish the job
-    // afterwards: left alone, the lease blocks the next run for the whole waitMs.
-    const lock = await acquireModelCacheLock(cacheDir, KEY, { pollMs: 5, waitMs: 1_000 });
-
-    const realReadFile = fsp.readFile;
-    let failing = true;
-    const spy = vi.spyOn(fsp, "readFile").mockImplementation(async (...args: any[]) => {
-      if (failing && String(args[0]).includes(".releasing")) {
-        throw Object.assign(new Error("EIO"), { code: "EIO" });
-      }
-      return (realReadFile as any)(...args);
-    });
-    try {
-      const startedAt = Date.now();
-      await lock.release();
-      expect(Date.now() - startedAt).toBeLessThan(1_000);
-      // While the reads fail the lease stays visible, so exclusion holds.
-      expect(await leaseFiles()).toEqual([`${paths().leasePrefix}1`]);
-
-      failing = false;
-      await vi.waitFor(
-        async () => expect(await leaseFiles()).toEqual([]),
-        { timeout: 4_000, interval: 50 },
-      );
-    } finally {
-      spy.mockRestore();
-    }
-    const names = await fsp.readdir(paths().lockDir).catch(() => [] as string[]);
-    expect(names.filter((name) => name.includes(".releasing"))).toEqual([]);
-  });
-
-  it("stops the heartbeat once the number has been re-claimed", async () => {
-    // Refreshing a number we no longer hold keeps a dead successor looking alive
-    // to waiters on another host.
-    const lock = await acquireModelCacheLock(cacheDir, KEY, {
-      pollMs: 5,
-      waitMs: 1_000,
-      heartbeatMs: 20,
-    });
-    const ourPath = path.join(paths().lockDir, `${paths().leasePrefix}1`);
-    const old = new Date(Date.now() - 120_000);
     await fsp.writeFile(
       ourPath,
       JSON.stringify({
@@ -598,12 +492,37 @@ describe("model cache lock", () => {
         token: "RIVAL",
       }),
     );
-    await fsp.utimes(ourPath, old, old);
 
-    await new Promise((resolve) => setTimeout(resolve, 250));
-    const stat = await fsp.stat(ourPath);
-    expect(stat.mtimeMs).toBeLessThan(old.getTime() + 5_000);
     await lock.release();
+
+    const raw = await fsp.readFile(ourPath, "utf8").catch(() => null);
+    expect(raw).not.toBeNull();
+    expect(JSON.parse(raw!).token).toBe("RIVAL");
+  });
+
+  it("leaves an unreadable lease in place rather than deleting on a guess", async () => {
+    // Unreadable means unknown, not absent: the file stays listed, so it keeps
+    // excluding other waiters, and release() returns without waiting on anything.
+    const lock = await acquireModelCacheLock(cacheDir, KEY, { pollMs: 5, waitMs: 1_000 });
+    const ourPath = path.join(paths().lockDir, `${paths().leasePrefix}1`);
+
+    const realReadFile = fsp.readFile;
+    const spy = vi.spyOn(fsp, "readFile").mockImplementation(async (...args: any[]) => {
+      if (String(args[0]) === ourPath) {
+        throw Object.assign(new Error("EIO"), { code: "EIO" });
+      }
+      return (realReadFile as any)(...args);
+    });
+    try {
+      await lock.release();
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(await leaseFiles()).toEqual([`${paths().leasePrefix}1`]);
+    const raw = await fsp.readFile(ourPath, "utf8").catch(() => null);
+    expect(raw).not.toBeNull();
+    expect(JSON.parse(raw!).pid).toBe(process.pid);
   });
 
   it("does not let a second waiter override a replacement that has only just started", async () => {
@@ -637,33 +556,6 @@ describe("model cache lock", () => {
     const secondLock = await second;
     await secondLock.release();
     expect(settled).toBe(2);
-  });
-
-  it("keeps an unidentifiable lease under its live name so it still excludes", async () => {
-    // A lease parked under the `.releasing` name is invisible to listLeases, so
-    // it can no longer stop a third process taking the number while its owner is
-    // still initialising. Unreadable means unknown, not "nobody holds it".
-    const lock = await acquireModelCacheLock(cacheDir, KEY, { pollMs: 5, waitMs: 1_000 });
-    const ourPath = path.join(paths().lockDir, `${paths().leasePrefix}1`);
-
-    const realReadFile = fsp.readFile;
-    const spy = vi.spyOn(fsp, "readFile").mockImplementation(async (...args: any[]) => {
-      if (String(args[0]).includes(".releasing")) {
-        throw Object.assign(new Error("EIO"), { code: "EIO" });
-      }
-      return (realReadFile as any)(...args);
-    });
-    try {
-      await lock.release();
-    } finally {
-      spy.mockRestore();
-    }
-
-    const names = await fsp.readdir(paths().lockDir).catch(() => [] as string[]);
-    expect(names.filter((name) => name.includes(".releasing"))).toEqual([]);
-    const raw = await fsp.readFile(ourPath, "utf8").catch(() => null);
-    expect(raw).not.toBeNull();
-    expect(JSON.parse(raw!).pid).toBe(process.pid);
   });
 
   it("does not strand the lease it just claimed when the re-read fails", async () => {

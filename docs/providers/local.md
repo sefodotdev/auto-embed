@@ -66,13 +66,39 @@ numbered, and the holder is the highest-numbered one whose owner is still
 running, so a waiting process takes the next number and simply outranks an
 abandoned lease instead of deleting a file another process might have just
 created. A holder killed on this machine is outranked as soon as its pid is
-gone; a holder on another machine sharing the cache, after two minutes without
-a heartbeat; and any holder that has itself held the lease for over 30 minutes,
-so a wedged download can never hang the CLI indefinitely. That ceiling measures
-the holder's tenure rather than the waiter's patience: one wedged download is
-replaced once, and the replacement is not replaced in turn until it too has run
-past 30 minutes. The cache directory holds no files you need to manage by hand;
-`rm -rf` on it only costs a re-download.
+gone, and any holder that has itself held the lease for over 30 minutes is
+replaced, so a wedged download can never hang the CLI indefinitely. That ceiling
+measures the holder's tenure rather than the waiter's patience: one wedged
+download is replaced once, and the replacement is not replaced in turn until it
+too has run past 30 minutes. The cache directory holds no files you need to
+manage by hand; `rm -rf` on it only costs a re-download.
+
+The lock coordinates processes on one machine. A lease taken on another machine
+is not waited for and does not wait for us — see the next section.
+
+## Sharing the cache between machines
+
+The lock is a directory of files, so it can sit on a directory shared over the
+network, but it does not serialise processes on different machines and does not
+claim to:
+
+- Its exclusion rests on `open(…, "wx")`. The Linux `open(2)` manual documents
+  that as atomic across a share only on NFSv3 or later: "In NFS environments
+  where O_EXCL support is not provided, programs that rely on it for performing
+  locking tasks will contain a race condition." On such a mount both machines can
+  win the same number and the lease provides no exclusion at all.
+- fastembed writes each file to a fixed `<name>.part` and then renames it into
+  place. Two machines downloading the same model at the same moment truncate and
+  write the *same* temporary file, the first rename publishes the mixture as the
+  model file, and the loser's rename then fails with `ENOENT`. Because
+  fastembed skips files that already exist, the corrupt weights are reused on
+  every later run until the cache is deleted.
+
+Two machines with different `$HOME`s have different caches and never meet. If you
+deliberately point `AUTO_EMBED_CACHE_DIR` at a shared path, run the downloads one
+machine at a time.
+
+## Config keys
 
 ## Config keys
 
