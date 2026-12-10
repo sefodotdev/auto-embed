@@ -28,10 +28,11 @@ only local model the CLI can use today: `--model` with any other local model exi
 `1` with `Unknown dimensions for fastembed model "…"`. Registering another model
 means adding it to `MODEL_DIMENSIONS` in `src/config/schema.ts`.
 
-The weights are downloaded on first use and cached in `./local_cache` (one
-directory per model). Subsequent runs reuse the cache, so the download is one-time
-per machine. Set `HF_ENDPOINT` to point fastembed at a mirror if
-`huggingface.co` is unreachable from your network.
+The weights are downloaded on first use and cached in `./local_cache` relative to
+the working directory (one directory per model). Subsequent runs from the same
+directory reuse it, but the cache is not shared between working directories: a run
+from a fresh directory downloads again. Set `HF_ENDPOINT` to point fastembed at a
+mirror if `huggingface.co` is unreachable from your network.
 
 ## Config keys
 

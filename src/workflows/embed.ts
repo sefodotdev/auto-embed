@@ -170,7 +170,7 @@ export function resolveDbName(
   return db;
 }
 
-async function resolvePlan(
+export async function resolvePlan(
   file: string,
   opts: EmbedWorkflowOptions,
   embeddingModel: string,
@@ -182,9 +182,11 @@ async function resolvePlan(
     // The plan describes the chunking strategy; the embedding model is
     // chosen by the runtime (--provider/--local/env/config). Override so
     // `--plan plan.json --local` works even when the plan was originally
-    // written against a different provider.
-    assertCollectionName(loaded.collection, db);
-    return { ...loaded, embeddingModel };
+    // written against a different provider. An explicit --collection still
+    // wins over the saved plan, and is validated like any other.
+    const collection = opts.collection ?? loaded.collection;
+    assertCollectionName(collection, db);
+    return { ...loaded, collection, embeddingModel };
   }
   const baseOverrides = {
     splitter: opts.splitter,

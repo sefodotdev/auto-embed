@@ -4,17 +4,31 @@
 rows stay in the collection forever. `sync` records every source in a manifest and
 reconciles the collection against it.
 
+`sync` is not in the published `1.2.5` package yet, so build the CLI from the
+repository first:
+
 ```bash
+git clone https://github.com/sefodotdev/auto-embed.git
+cd auto-embed
+npm ci
+npm run build
 cd examples/sync-a-folder
+```
+
+Then run the flow with the built CLI:
+
+```bash
+AE=../../dist/index.js
 
 # 1. First sync: ingest both docs and record them in the collection manifest
-auto-embed sync ./docs --collection handbook --local
+node $AE sync ./docs --collection handbook --local
 
 # 2. Predict the next run — what would re-embed, what would be pruned — for free
-auto-embed sync ./docs --collection handbook --local --prune --dry-run
+node $AE sync ./docs --collection handbook --local --prune --dry-run
 
-# 3. Delete docs/guides/setup.md and re-run with --prune: its vectors go away
-auto-embed sync ./docs --collection handbook --local --prune
+# 3. Remove a document, then delete its vectors
+rm docs/guides/setup.md
+node $AE sync ./docs --collection handbook --local --prune
 ```
 
 `--local` uses fastembed + a local Chroma server, so no API key is needed. Once

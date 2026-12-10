@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { llmPlan, loadPlanFile, resolvePlannerProvider } from "../src/plan/llm.js";
+import { resolvePlan } from "../src/workflows/embed.js";
 
 const originalFetch = globalThis.fetch;
 
@@ -306,5 +307,62 @@ describe("loadPlanFile", () => {
     const planPath = path.join(tmp, "bad.json");
     await fsp.writeFile(planPath, JSON.stringify({ version: 2 }));
     await expect(loadPlanFile(planPath)).rejects.toThrow(/schema/);
+  });
+});
+
+describe("resolvePlan with a saved plan", () => {
+  async function writePlan(collection: string): Promise<string> {
+    const planPath = path.join(tmp, "saved-plan.json");
+    await fsp.writeFile(
+      planPath,
+      JSON.stringify({
+        version: 1,
+        splitter: "recursive",
+        chunkSize: 500,
+        overlap: 50,
+        metadata: {},
+        collection,
+        embeddingModel: "voyage-3",
+      }),
+    );
+    return planPath;
+  }
+
+  it("lets an explicit --collection win over the plan's collection", async () => {
+    const planPath = await writePlan("saved");
+    const plan = await resolvePlan(
+      file,
+      { plan: planPath, collection: "cli-wins" },
+      "text-embedding-3-small",
+      {} as never,
+      "chroma",
+    );
+    expect(plan.collection).toBe("cli-wins");
+    expect(plan.chunkSize).toBe(500);
+  });
+
+  it("keeps the plan's collection when no --collection is given", async () => {
+    const planPath = await writePlan("saved");
+    const plan = await resolvePlan(
+      file,
+      { plan: planPath },
+      "text-embedding-3-small",
+      {} as never,
+      "chroma",
+    );
+    expect(plan.collection).toBe("saved");
+  });
+
+  it("rejects an illegal explicit --collection before any work", async () => {
+    const planPath = await writePlan("saved");
+    await expect(
+      resolvePlan(
+        file,
+        { plan: planPath, collection: "Invalid Name!" },
+        "text-embedding-3-small",
+        {} as never,
+        "pgvector",
+      ),
+    ).rejects.toMatchObject({ exitCode: 1 });
   });
 });

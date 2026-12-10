@@ -7,7 +7,7 @@
 Two commands do the work. `embed` ingests files once, and re-runs are incremental: unchanged files cost zero API calls, and an edited file re-embeds only the chunks whose text or structural position changed. `sync` keeps one collection matching a folder: it ingests exactly what `embed` would for the same inputs, records every source in a manifest, and with `--prune` deletes the vectors of documents you removed.
 
 - **Reconciling sync.** `auto-embed sync ./docs --collection handbook` records every source in a per-collection manifest; `--prune` removes the vectors of documents no longer in the folder. `--dry-run` reports what would change without spending anything.
-- **Incremental per chunk, not per file.** Chunk IDs are content-addressed over the source path, a structural locator (header breadcrumb, page, JSON path, row, line) and the chunk text, so inserting a section re-embeds that section, moving the checkout re-embeds nothing, and renaming a file re-embeds it.
+- **Incremental per chunk, not per file.** Chunk IDs are content-addressed over the source path, a structural locator (header breadcrumb, page, JSON path, row, line) and the chunk text. Inserting a markdown section re-embeds that section, moving the checkout re-embeds nothing, renaming a file re-embeds it — and inserting a CSV row or JSONL line re-embeds the records after it, because their positions move.
 - **Zero-key prototype.** `--local` runs end-to-end with fastembed + Chroma — no API keys.
 - **5 embedding providers, 4 vector DBs.** OpenAI · Google · Voyage · Cohere · fastembed. pgvector · Pinecone · Qdrant · Chroma.
 - **Per-database collection names.** Derived names are normalised to the target's rules, and an illegal explicit `--collection` fails before any embedding spend.
@@ -319,10 +319,10 @@ The chunker uses `js-tiktoken` for token counts and a port of LangChain's recurs
 Each chunk gets a deterministic ID:
 
 ```
-sha256("auto-embed:chunk:v1" · chunkerVersion · sourceKey · locator · ordinal · text)[:16]
+sha256("auto-embed:chunk:v1" NUL chunkerVersion NUL sourceKey NUL locator NUL ordinal NUL text)[:16]
 ```
 
-`sourceKey` is the source path relative to the working directory. `locator` is structural — the header breadcrumb, PDF page, JSON path, CSV row or line number — never a document-wide chunk offset, so an insertion does not shift its neighbours. `ordinal` keeps byte-identical chunks that share one locator distinct. The ID is the row key in the collection, so identical bytes, the same plan and the same model produce the same IDs on any machine and in any checkout directory.
+The fields are joined by NUL bytes. `sourceKey` is the source path relative to the working directory. `locator` is structural — a header breadcrumb, PDF page, JSON path, CSV row or JSONL line — never a document-wide chunk offset, so a Markdown insertion does not shift its neighbours. A CSV row or JSONL line *is* a position, so inserting one above others moves them and they re-embed. `ordinal` keeps byte-identical chunks that share one locator distinct. The ID hashes content and structure only — not the provider or the model — and it is the row key in the collection, so identical bytes at the same relative path produce the same IDs on any machine and in any checkout directory.
 
 A per-file lockfile lives at `./.auto-embed/<sha256(sourceKey)[:16]>.lock.json`; a per-collection manifest lives under `./.auto-embed/manifests/`. The directory is ignored by default because it also contains temporary job/evaluation state. Teams that deliberately share idempotency state with CI can force-add only the stable `*.lock.json` files; do not commit job state or local evaluation output.
 
@@ -334,7 +334,7 @@ The plan is a small JSON document describing how to chunk one file: splitter typ
 
 - File hash, plan, model and chunk set unchanged → skip, `up to date`, **zero API calls**.
 - File content changed → diff chunk IDs; embed only the new ones; delete the removed ones after the replacements land. A chunk whose text is unchanged but whose position metadata moved is refreshed in place where the adapter supports it, and re-embedded where it does not.
-- Embedding model, provider or dimensions changed → refuse to write, so a populated collection never mixes vector spaces. Use `--force` to replace every chunk, or pick a fresh `--collection` (a dimension change needs a fresh collection either way).
+- Embedding model, provider or dimensions changed → refuse to write, so a populated collection never mixes vector spaces. Use `--force` to replace every chunk, or pick a fresh `--collection` (a dimension change needs a fresh collection either way). `--force` only covers the sources in the run: anything left out keeps its old vectors and its manifest entry still names the old model, so a model change means running over the whole collection or starting a new one.
 - `CHUNKER_VERSION` changed (this release ships `6`) → every ID changes. The first run after an upgrade re-embeds each file once and deletes the superseded rows; runs after that are incremental again. This is a one-time cost, not a permanent regression.
 
 ### Crash recovery
@@ -361,13 +361,13 @@ The command atomically writes `.auto-embed/eval/evaluation.json` and a self-cont
 
 `bun run quality` runs strict typechecking, the complete test suite, the production build, a circular-dependency scan, built-CLI smoke tests, the offline retrieval gate, and npm archive/cold-start validation. The opt-in `bun run perf:large` adds the generated 128 MB TXT/JSONL memory and determinism gate.
 
-CI runs on GitHub Actions in four legs: Node 20 and Node 22 on Ubuntu, Node 22 on macOS and Node 22 on Windows. Each leg installs with `npm ci` from the committed `package-lock.json`, then typechecks, runs the suite, builds, checks for circular dependencies, runs the built-CLI smoke test, the offline retrieval gate, and the package/cold-start gate. Every push and pull request runs it; there is no commit-message or tag condition.
+CI runs on GitHub Actions in four legs: Node 20 and Node 22 on Ubuntu, Node 22 on macOS and Node 22 on Windows. Each leg installs with `npm ci` from the committed `package-lock.json`, then typechecks, runs the suite, builds, checks for circular dependencies, runs the built-CLI smoke test, the offline retrieval gate, and the package/cold-start gate. Every push to `main` and every pull request runs it; there is no commit-message or tag condition.
 
 Measured on this tree, with the command that produced each number:
 
 | Metric | Measured | Command |
 |---|---|---|
-| Tests | 372 passing across 25 files | `npm test` |
+| Tests | 375 passing across 25 files | `npm test` |
 | npm archive | 197 KB packed, 830 KB unpacked | `node test/release-check.mjs` |
 | Cold start | median 191 ms, range 155–418 ms, over 19 runs at load average 3–9; each run prints the max of its own three `--help` starts, against a 500 ms budget | `for i in $(seq 19); do node test/release-check.mjs; done` |
 
