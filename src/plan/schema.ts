@@ -18,10 +18,10 @@ export const EmbedPlanSchema = z.object({
   chunkSize: z.number().int().positive(),
   overlap: z.number().int().nonnegative(),
   metadata: z.record(z.string()),
-  collection: z
-    .string()
-    .min(1)
-    .regex(/^[a-z0-9][a-z0-9_-]*$/, "must be lowercase alphanumeric with - or _"),
+  // Legal names differ per vector DB (e.g. chroma allows uppercase and ".",
+  // pgvector forbids "-"), so the plan only requires a non-empty string and
+  // the target-specific rule is enforced by assertCollectionName.
+  collection: z.string().min(1),
   embeddingModel: z.string().min(1),
 });
 export type EmbedPlan = z.infer<typeof EmbedPlanSchema>;

@@ -24,6 +24,7 @@ import {
 } from "../commands/chunks-report.js";
 import { expandInputArgs } from "../commands/inputs.js";
 import { createVectorExportWriter } from "../commands/vector-export.js";
+import { assertCollectionName, normalizeCollectionName } from "../vector-dbs/naming.js";
 
 export interface EmbedWorkflowOptions {
   collection?: string;
@@ -150,11 +151,30 @@ function applyLocalShortcut(opts: EmbedWorkflowOptions): EmbedWorkflowOptions {
   };
 }
 
+function resolveDbName(
+  opts: EmbedWorkflowOptions,
+  cfg: Awaited<ReturnType<typeof loadConfig>>,
+): VectorDbName {
+  const db: VectorDbName =
+    opts.db ??
+    (process.env.AUTO_EMBED_DB as VectorDbName | undefined) ??
+    cfg.defaults?.db ??
+    "chroma";
+  if (!VectorDbName.options.includes(db)) {
+    throw new AutoEmbedError(
+      `Unknown vector DB: ${db}. Expected one of: ${VectorDbName.options.join(", ")}.`,
+      ExitCode.UserConfig,
+    );
+  }
+  return db;
+}
+
 async function resolvePlan(
   file: string,
   opts: EmbedWorkflowOptions,
   embeddingModel: string,
   cfg: Awaited<ReturnType<typeof loadConfig>>,
+  db: VectorDbName,
 ): Promise<EmbedPlan> {
   if (typeof opts.plan === "string") {
     const loaded = await loadPlanFile(opts.plan);
@@ -162,6 +182,7 @@ async function resolvePlan(
     // chosen by the runtime (--provider/--local/env/config). Override so
     // `--plan plan.json --local` works even when the plan was originally
     // written against a different provider.
+    assertCollectionName(loaded.collection, db);
     return { ...loaded, embeddingModel };
   }
   const baseOverrides = {
@@ -171,6 +192,7 @@ async function resolvePlan(
     collection: opts.collection,
     metadata: opts.metadataValues ?? (opts.metadata ? parseMetadata(opts.metadata) : undefined),
   };
+  let plan: EmbedPlan;
   if (opts.plan === true) {
     const { provider, apiKey } = resolvePlannerProvider(process.env, cfg);
     log.info(pc.dim(`tuning plan via ${provider}…`));
@@ -181,13 +203,23 @@ async function resolvePlan(
       provider,
       apiKey,
     });
-    return mergeOverrides(tuned, baseOverrides);
+    plan = mergeOverrides(tuned, baseOverrides);
+  } else {
+    plan = heuristicPlan({
+      sourcePath: file,
+      embeddingModel,
+      db,
+      overrides: baseOverrides,
+    });
   }
-  return heuristicPlan({
-    sourcePath: file,
-    embeddingModel,
-    overrides: baseOverrides,
-  });
+  // An explicit --collection is validated above (heuristicPlan) or below and
+  // must never be silently renamed. A planner-generated name is safe to
+  // normalise into the target's rules.
+  if (baseOverrides.collection === undefined) {
+    plan = { ...plan, collection: normalizeCollectionName(plan.collection, db) };
+  }
+  assertCollectionName(plan.collection, db);
+  return plan;
 }
 
 function mergeOverrides(
@@ -232,8 +264,7 @@ async function runReal(
   const cfg = await loadConfig();
   const { provider, model } = resolveModelFromConfig(opts, cfg);
   const env = process.env;
-  const db: VectorDbName =
-    opts.db ?? (env.AUTO_EMBED_DB as VectorDbName | undefined) ?? cfg.defaults?.db ?? "chroma";
+  const db = resolveDbName(opts, cfg);
   opts = applyConfigDefaults(opts, cfg, db);
 
   let apiKey = "";
@@ -244,7 +275,7 @@ async function runReal(
 
   // If --plan with a value is set, the pipeline will see the loaded plan via
   // resolvePlan. Otherwise the pipeline runs the heuristic plan internally.
-  const plan = await resolvePlan(file, opts, model, cfg);
+  const plan = await resolvePlan(file, opts, model, cfg, db);
 
   const outcome = await runPipeline({
     file,
@@ -286,8 +317,9 @@ async function runDryRun(file: string, rawOpts: EmbedWorkflowOptions): Promise<v
   const cfg = await loadConfig();
   opts = applyConfigDefaults(opts, cfg);
   const { model } = resolveModelFromConfig(opts, cfg);
+  const db = resolveDbName(opts, cfg);
 
-  const plan = await resolvePlan(file, opts, model, cfg);
+  const plan = await resolvePlan(file, opts, model, cfg, db);
   const document = await parseFile(file);
   await primeTokenizer();
   const chunks = await chunkDocument(document, plan);
@@ -302,11 +334,12 @@ async function runShowChunks(files: string[], rawOpts: EmbedWorkflowOptions): Pr
   const cfg = await loadConfig();
   opts = applyConfigDefaults(opts, cfg);
   const { model } = resolveModelFromConfig(opts, cfg);
+  const db = resolveDbName(opts, cfg);
   const entries: ChunkReportEntry[] = [];
 
   await primeTokenizer();
   for (const file of files) {
-    const plan = await resolvePlan(file, opts, model, cfg);
+    const plan = await resolvePlan(file, opts, model, cfg, db);
     const document = await parseFile(file);
     const chunks = await chunkDocument(document, plan);
     entries.push({ file, plan, chunks });
@@ -337,7 +370,8 @@ async function runPlanOnly(file: string, rawOpts: EmbedWorkflowOptions): Promise
   const cfg = await loadConfig();
   opts = applyConfigDefaults(opts, cfg);
   const { model } = resolveModelFromConfig(opts, cfg);
-  const plan = await resolvePlan(file, opts, model, cfg);
+  const db = resolveDbName(opts, cfg);
+  const plan = await resolvePlan(file, opts, model, cfg, db);
   const outPath = path.resolve(opts.out ?? "plan.json");
   await fsp.writeFile(outPath, JSON.stringify(plan, null, 2) + "\n");
   log.success(`wrote plan to ${pc.cyan(outPath)}`);

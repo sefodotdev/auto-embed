@@ -1,10 +1,14 @@
 import path from "node:path";
+import { VectorDbName } from "../config/schema.js";
 import { contentExtension } from "../util/extensions.js";
+import { assertCollectionName, normalizeCollectionName } from "../vector-dbs/naming.js";
 import { EmbedPlan, EmbedPlanSchema, SplitterName } from "./schema.js";
 
 interface HeuristicInput {
   sourcePath: string;
   embeddingModel: string;
+  /** Target DB; drives which collection names are legal. Defaults to chroma. */
+  db?: VectorDbName;
   /** Optional overrides from CLI flags. */
   overrides?: Partial<Pick<EmbedPlan, "splitter" | "chunkSize" | "overlap" | "collection" | "metadata">>;
 }
@@ -53,7 +57,10 @@ export function heuristicPlan(input: HeuristicInput): EmbedPlan {
   const chunkSize =
     input.overrides?.chunkSize ?? CHUNK_SIZE_OVERRIDES[splitter] ?? DEFAULT_CHUNK_SIZE;
   const overlap = input.overrides?.overlap ?? DEFAULT_OVERLAP;
-  const collection = input.overrides?.collection ?? deriveCollectionName(input.sourcePath);
+  const db = input.db ?? "chroma";
+  const explicitCollection = input.overrides?.collection;
+  if (explicitCollection !== undefined) assertCollectionName(explicitCollection, db);
+  const collection = explicitCollection ?? deriveCollectionName(input.sourcePath, db);
 
   const plan: EmbedPlan = {
     version: 1,
@@ -71,14 +78,15 @@ export function heuristicPlan(input: HeuristicInput): EmbedPlan {
 /**
  * Filename → kebab-case collection. "Foo Bar.PDF" → "foo-bar".
  * Strips the extension and any leading characters that the schema regex
- * forbids.
+ * forbids, then normalises the result into a name the target DB accepts
+ * (pgvector, for example, uses "_" instead of "-").
  */
-export function deriveCollectionName(sourcePath: string): string {
+export function deriveCollectionName(sourcePath: string, db: VectorDbName = "chroma"): string {
   const base = path.basename(sourcePath, path.extname(sourcePath));
   const slug = base
     .toLowerCase()
     .replace(/[^a-z0-9_-]+/g, "-")
     .replace(/^-+|-+$/g, "")
     .replace(/^[^a-z0-9]+/, "");
-  return slug || "default";
+  return normalizeCollectionName(slug || "default", db);
 }
