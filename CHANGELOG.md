@@ -197,16 +197,17 @@ one re-embed (see Breaking).
   chunk IDs to retire — and a changed URL or host selects a different server, where
   the deletes either find nothing or remove the wrong rows, leaving the original
   ones in place. Either way the `1.2.x` rows remain for you to delete by hand.
-  `--prune-orphans` also reaches them, but it deletes every row in the collection
-  that the resulting manifest does not claim — including rows written by another
-  source or another application that shares that collection. Confirm the collection
-  holds nothing else you need before using it. Two cases leave rows the upgrade
-  cannot reach:
-  a source you had already retargeted under `1.2.x` (embedded into A and then B)
-  leaves rows in A, since the lockfile now names B; and if the upgrade run itself
-  targets a collection other than the one the legacy lock names (a C chosen now),
-  the cleanup runs against C and the rows in B remain. Clean up each previous
-  target as well.
+  `--prune-orphans` reaches them too, but only if the run is pointed at the
+  endpoint and collection the old rows actually live in: it scans the database the
+  run resolves, so a cleanup launched at the new endpoint sees none of them. It
+  also deletes every row in that collection the resulting manifest does not claim —
+  including rows written by another source or another application that shares the
+  collection. Confirm the collection holds nothing else you need before using it.
+  Two cases leave rows the upgrade cannot reach: a source you had already retargeted
+  under `1.2.x` (embedded into A and then B) leaves rows in A, since the lockfile
+  now names B; and if the upgrade run itself targets a collection other than the one
+  the legacy lock names (a C chosen now), the cleanup runs against C and the rows in
+  B remain. Clean up each previous target as well.
 - **`--yes` / `-y` is removed** from `embed` and `sync`. It was parsed but never
   read — the CLI is already non-interactive in pipes and CI — so passing it is now
   an unknown-option error.
