@@ -801,7 +801,7 @@ describe("runPipeline", () => {
     expect((await readLockfile(file))?.pending).toEqual(expect.arrayContaining([real, orphan]));
   });
 
-  it("does not retire another collection's rows when the target changes", async () => {
+  it("re-embeds into a new target instead of retiring from the old lockfile", async () => {
     const file = path.join(tmp, "doc.md");
     await fsp.writeFile(file, "# Guide\n\nKubernetes schedules containers in a cluster.\n");
     let lock: Lockfile | null = null;
@@ -820,7 +820,8 @@ describe("runPipeline", () => {
 
     // The lock is keyed by source, so it still describes the "first" collection.
     // Retiring from it here would delete the same chunk in "second" because a
-    // payload written elsewhere dropped `owner`.
+    // payload written elsewhere dropped `owner`; refreshing it in place would
+    // touch a row that does not exist in "second".
     vi.resetModules();
     const { runPipeline, db } = await setupPipelineWithFakes();
     db.stored.set(lock!.chunks[0]!.id, { ...lock!.chunks[0]!.meta });
@@ -833,8 +834,11 @@ describe("runPipeline", () => {
     });
 
     expect(db.writes.filter((w) => w.op === "delete")).toHaveLength(0);
-    expect(db.stored.get(lock!.chunks[0]!.id)).toHaveProperty("owner");
+    // None of that lock's rows exist in "second", so the chunk is new there and
+    // must be embedded rather than refreshed in place.
+    expect(db.upserts.flatMap((u) => u.rows.map((r) => r.id))).toEqual([lock!.chunks[0]!.id]);
     expect((await readLockfile(file))?.pending ?? []).toEqual([]);
+    expect((await readLockfile(file))?.collection).toBe("second");
   });
 
   it("re-embeds retained chunks when the adapter cannot refresh metadata", async () => {

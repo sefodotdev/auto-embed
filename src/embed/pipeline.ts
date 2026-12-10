@@ -206,6 +206,10 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
     Boolean(previous) &&
     previous!.collection === plan.collection &&
     previous!.vectorDb === db.name;
+  // A lock written for another target says nothing about this one: none of its
+  // chunk rows exist in the collection this run writes, so every chunk is new
+  // here and a "kept" chunk must be embedded rather than refreshed in place.
+  const retargeted = Boolean(previous) && !sameTarget;
 
   // Membership, not position: a chunk is unchanged when its content-addressed
   // ID is anywhere in the previous lock, so reordering sections re-embeds nothing.
@@ -215,7 +219,7 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
   // adapter supports it; otherwise they are re-embedded, since a stale payload is
   // worse than paying for an embedding of unchanged text.
   const staleMeta =
-    input.force || input.captureVectors
+    input.force || input.captureVectors || retargeted
       ? []
       : chunks.filter((c) => keptIds.has(c.id) && !sameMeta(lockedMeta.get(c.id), c.meta));
   // Chroma merges payload keys on upsert as well as on update (verified against
@@ -245,7 +249,7 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
   const metaOnly = staleMeta.filter((c) => !retiredIds.has(c.id));
   const metaOnlyIds = new Set(metaOnly.map((c) => c.id));
   const canRefreshMetadata = typeof db.updateMetadata === "function";
-  const toEmbed = input.force || input.captureVectors
+  const toEmbed = input.force || input.captureVectors || retargeted
     ? chunks
     : chunks.filter(
         (c) =>
