@@ -297,6 +297,46 @@ describe("model cache lock", () => {
     expect(await readLeases()).toEqual([expect.objectContaining({ epoch: 1, token: "live" })]);
   });
 
+  it("gives an epoch back when another lease went live while it was claiming", async () => {
+    // A stale epoch: we list (abandoned lease 1) and select epoch 2, but another
+    // process takes the directory in the gap before our exclusive create. Our
+    // create still succeeds, so the claim alone proves nothing.
+    await writeLease(1, { pid: 4_000_000, host: os.hostname(), token: "dead" });
+    const realOpen = fsp.open;
+    let injected = false;
+    const spy = vi.spyOn(fsp, "open").mockImplementation(async (...args: any[]) => {
+      if (!injected && args[1] === "wx" && String(args[0]).endsWith(`${paths().leasePrefix}2`)) {
+        injected = true;
+        const p2 = path.join(paths().lockDir, `${paths().leasePrefix}2`);
+        // B claims 2, prunes the dead 1, fails, releases 2; C then claims 1.
+        await fsp.writeFile(p2, JSON.stringify({ pid: 999999, host: os.hostname(), token: "B" }));
+        await fsp.rm(path.join(paths().lockDir, `${paths().leasePrefix}1`), { force: true });
+        await fsp.rm(p2, { force: true });
+        await fsp.writeFile(
+          path.join(paths().lockDir, `${paths().leasePrefix}1`),
+          JSON.stringify({ pid: process.pid, host: os.hostname(), startedAt: "c", token: "C" }),
+        );
+      }
+      return (realOpen as any)(...args);
+    });
+
+    let acquired = false;
+    const pending = acquireModelCacheLock(cacheDir, KEY, { pollMs: 5, waitMs: 60_000 }).then((l) => {
+      acquired = true;
+      return l;
+    });
+    await new Promise((r) => setTimeout(r, 250));
+    const gotItEarly = acquired;
+    // C finishes; the waiter may now proceed.
+    await fsp.rm(path.join(paths().lockDir, `${paths().leasePrefix}1`), { force: true });
+    const lock = await pending;
+    spy.mockRestore();
+    // The injected holder was still live for the whole of that window, so the
+    // waiter must not have entered init behind it.
+    expect(gotItEarly).toBe(false);
+    await lock.release();
+  });
+
   it("does not strand the lease it just claimed when the re-read fails", async () => {
     // The claim creates <lease.N> carrying our own pid, which stays live for as
     // long as this process runs. If the post-claim re-read throws without
