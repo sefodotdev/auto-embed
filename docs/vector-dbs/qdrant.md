@@ -41,5 +41,6 @@ If the collection already exists with a different size, the integrity guard refu
 
 - Qdrant point IDs must be unsigned integers **or** UUIDs — arbitrary strings are rejected. Auto-embed's chunk IDs are 16-character hex (sha256 prefix); the adapter maps each one to a deterministic UUID-shaped ID (`<8>-<4>-<4>-<4>-<12>`). The original chunk ID is preserved in payload as `_chunkId` for traceability.
 - The chunk's text is stored in payload as `_text`.
+- Qdrant **replaces** a point's payload on `upsert` and **merges** it on `setPayload` (the metadata-refresh path). A key another tool added to a point is lost on the next upsert of that point, kept on a metadata refresh.
 - Upserts are batched at 200 points per request.
 - For cloud Qdrant, make sure the API key is present **before** running — the connection-time auth check returns 401 rather than a helpful error.

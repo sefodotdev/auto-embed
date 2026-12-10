@@ -158,19 +158,12 @@ one re-embed (see Breaking).
   because a chunk ID is scoped to its source, not to a collection. What a run
   touches in the destination is exactly what it can name: it deletes
   `diff.removed` plus `orphanedPending`, both derived from the source's own
-  lockfile. On a retarget it also deletes each row before re-upserting it, so a
-  row that already held the same chunk under another destination's lock or under
-  another tool's write loses the payload keys that write added. An ordinary run
-  takes that delete-then-upsert path only for rows whose payload must be replaced
-  (a dropped key, or a `pending` replacement) and re-upserts every other row it
-  writes in place — and whether that write keeps another tool's keys depends on the
-  adapter: Chroma merges payload keys on both its upsert and its metadata refresh,
-  while pgvector replaces `metadata` wholesale on both, so there a row this run
-  writes keeps only this plan's keys; Qdrant and Pinecone replace the payload on
-  their upsert and merge it on their metadata refresh. A row whose ID this run
-  neither deletes nor writes is left alone either way. So a retarget does re-embed
-  and replace every chunk it writes, but the destination holds exactly this run's
-  chunks only if nothing else had written to it.
+  lockfile. On a retarget it replaces every row it writes, deleting it first, so a
+  row that already held that chunk under another destination's lock or under
+  another tool's write comes back with this plan's payload and nothing else. Rows it
+  does not write are left as they were. So a retarget does re-embed and replace
+  every chunk it writes, but the destination holds exactly this run's chunks only if
+  nothing else had written to it.
   One case is still open: changing only the vector DB while the collection name
   stays the same — a direct `embed` at Chroma and then at pgvector on unchanged
   bytes — is reported `up to date` by the no-work fast path, which returns before

@@ -35,5 +35,6 @@ If the index already exists with a different dimension, the integrity guard refu
 
 - Pinecone metadata accepts strings, numbers, booleans, and string arrays only. Auto-embed serialises nested objects to JSON, and converts mixed arrays to string arrays via `String()`.
 - The chunk's text is stored in metadata as `_text` so you can retrieve it on query without a second lookup. Pinecone's metadata budget is generous (~40 KB/record).
+- Pinecone **replaces** a record's metadata on `upsert` and **merges** it on `update` (the metadata-refresh path), so a key another tool added survives a refresh but not an upsert. A metadata-only update is unavailable on older SDK builds, where auto-embed re-embeds the chunk instead.
 - Upserts are batched at 100 records per request — Pinecone's published cap.
 - `--db pinecone` does not auto-create namespaces; the default namespace is used.

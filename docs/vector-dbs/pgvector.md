@@ -40,6 +40,7 @@ Re-runs use `INSERT … ON CONFLICT (id) DO UPDATE` so the upsert is idempotent.
 ## Gotchas
 
 - The Postgres server must have the `pgvector` extension installed (`CREATE EXTENSION IF NOT EXISTS vector` runs on every connection). Hosted Postgres providers expose this as a checkbox; for self-hosted, follow the [pgvector installation guide](https://github.com/pgvector/pgvector#installation).
+- pgvector **replaces** `metadata` on both paths: `INSERT … ON CONFLICT (id) DO UPDATE SET metadata = EXCLUDED.metadata` for an upsert, and `UPDATE … SET metadata` for a metadata refresh. A key another tool added to a row auto-embed writes is gone afterwards.
 - The integrity guard reads the column's `vector(N)` dimension via `pg_attribute.atttypmod`. If a non-superuser can't read `pg_attribute`, the guard falls back to "unknown" rather than crashing — so the lockfile-side check remains the canonical safety net.
 - Index recommendations (HNSW or IVFFlat) are not added automatically; create the index that fits your query workload separately:
   ```sql
