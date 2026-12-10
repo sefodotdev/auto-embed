@@ -70,6 +70,17 @@ const ROWS: Row[] = [
     explicitLegal: { chroma: false, pgvector: false, pinecone: false, qdrant: false },
   },
   {
+    label: "pgvector truncation boundary",
+    value: "a".repeat(62) + "_b",
+    derived: {
+      chroma: "a".repeat(62) + "_b",
+      pgvector: "a".repeat(62) + "_",
+      pinecone: "a".repeat(45),
+      qdrant: "a".repeat(62) + "_b",
+    },
+    explicitLegal: { chroma: true, pgvector: false, pinecone: false, qdrant: true },
+  },
+  {
     label: "normal name",
     value: "handbook",
     derived: { chroma: "handbook", pgvector: "handbook", pinecone: "handbook", qdrant: "handbook" },

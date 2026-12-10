@@ -99,7 +99,11 @@ export function normalizeCollectionName(raw: string, db: VectorDbName): string {
   if (!name) name = "default";
 
   if (name.length > rule.maxLength) {
-    name = trimSeparators(name.slice(0, rule.maxLength), rule.separator);
+    name = name.slice(0, rule.maxLength);
+    // PostgreSQL truncates long identifiers at 63 bytes itself; a trailing
+    // "_" is legal there, so keep it to preserve the physical table name.
+    // Chroma/Pinecone reject a trailing "-", hence the trim fallback.
+    if (!isValidCollectionName(name, db)) name = trimSeparators(name, rule.separator);
   }
   if (name.length < rule.minLength) {
     name = (name + rule.separator + "docs").slice(0, rule.maxLength);
