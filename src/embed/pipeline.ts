@@ -1,4 +1,5 @@
 import { Chunk, chunkSource, CHUNKER_VERSION } from "../chunker/index.js";
+import { countTokensSync, primeTokenizer } from "../chunker/tokens.js";
 import { Config } from "../config/index.js";
 import { EmbeddingProviderName, VectorDbName } from "../config/schema.js";
 import { AutoEmbedError, ExitCode } from "../errors.js";
@@ -51,6 +52,11 @@ export interface PipelineInput {
   /** Receives vectors generated for this invocation before they are upserted. */
   captureVectors?: (rows: readonly Embedded[]) => Promise<void>;
   signal?: AbortSignal;
+  /**
+   * Count the tokens of retained chunks so the caller can price what an
+   * incremental run avoided paying for. Off by default: `embed` never needs it.
+   */
+  measureTokens?: boolean;
 }
 
 export type PipelineOutcome =
@@ -60,6 +66,9 @@ export type PipelineOutcome =
       lockfilePath: string;
       chunkCount: number;
       plan: EmbedPlan;
+      dimensions: number;
+      /** Tokens of chunks that were already present; 0 unless measureTokens. */
+      tokensKept: number;
     }
   | {
       kind: "embedded";
@@ -69,8 +78,19 @@ export type PipelineOutcome =
       addedCount: number;
       removedCount: number;
       keptCount: number;
+      /** Chunks that actually went to the provider this run. */
+      embeddedCount: number;
+      dimensions: number;
+      /** Tokens of chunks that were already present; 0 unless measureTokens. */
+      tokensKept: number;
       durationMs: number;
     };
+
+interface PipelineChunk {
+  id: string;
+  meta: Record<string, unknown>;
+  tokens?: number;
+}
 
 export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome> {
   const env = input.env ?? process.env;
@@ -92,10 +112,20 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
     });
   const planHash = hashPlan(plan);
 
-  const chunks: Array<{ id: string; meta: Record<string, unknown> }> = [];
+  // `sync` reports what an unchanged source saved, which is a token count while
+  // the chunk text is still available. Counted inline and kept as a number so a
+  // streaming source still never holds its own text for the whole pass.
+  const measureTokens = input.measureTokens === true;
+  if (measureTokens) await primeTokenizer();
+  const chunks: PipelineChunk[] = [];
   for await (const chunk of chunkSource(source, plan)) {
-    chunks.push({ id: chunk.id, meta: chunk.meta });
+    chunks.push(
+      measureTokens
+        ? { id: chunk.id, meta: chunk.meta, tokens: countTokensSync(chunk.text) }
+        : { id: chunk.id, meta: chunk.meta },
+    );
   }
+  const totalTokens = chunks.reduce((sum, chunk) => sum + (chunk.tokens ?? 0), 0);
   const sourceHash = await hashFile(input.file);
 
   const provider = await resolveProvider({
@@ -149,6 +179,8 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
         lockfilePath: lockfilePathFor(input.file),
         chunkCount: chunks.length,
         plan,
+        dimensions: dim,
+        tokensKept: totalTokens,
       };
     }
   }
@@ -178,6 +210,11 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
     : chunks.filter(
         (c) => !keptIds.has(c.id) || (!canRefreshMetadata && metaOnly.includes(c)),
       );
+  const embedIds = new Set(toEmbed.map((chunk) => chunk.id));
+  const embeddedTokens = chunks.reduce(
+    (sum, chunk) => sum + (embedIds.has(chunk.id) ? (chunk.tokens ?? 0) : 0),
+    0,
+  );
 
   const jobSpec: JobSpec = {
     sourcePath: input.file,
@@ -272,6 +309,9 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
       addedCount: diff.added.length || toEmbed.length,
       removedCount: diff.removed.length,
       keptCount: diff.kept.length,
+      embeddedCount: toEmbed.length,
+      dimensions: dim,
+      tokensKept: totalTokens - embeddedTokens,
       durationMs: Date.now() - start,
     };
   } catch (err) {

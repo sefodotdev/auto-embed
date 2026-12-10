@@ -2,6 +2,7 @@ import { Command } from "commander";
 import { buildInitCommand } from "./commands/init.js";
 import { buildEmbedCommand } from "./commands/embed.js";
 import { buildPlanCommand } from "./commands/plan.js";
+import { buildSyncCommand } from "./commands/sync.js";
 import { buildConfigCommand } from "./commands/config.js";
 import { buildProvidersCommand } from "./commands/providers.js";
 import { isAutoEmbedError } from "./errors.js";
@@ -30,6 +31,7 @@ function buildProgram(): Command {
 
   program.addCommand(buildInitCommand());
   program.addCommand(buildEmbedCommand(), { isDefault: true });
+  program.addCommand(buildSyncCommand());
   program.addCommand(buildPlanCommand());
   program.addCommand(buildConfigCommand());
   program.addCommand(buildProvidersCommand());

@@ -7,6 +7,7 @@
 - **One command, full pipeline.** Parse → chunk → embed → upsert.
 - **Zero-key prototype.** `--local` runs end-to-end with fastembed + Chroma — no API keys.
 - **Idempotent.** A `.auto-embed/` lockfile makes re-runs cheap; editing a paragraph re-embeds only the affected chunks.
+- **Reconciling sync.** `auto-embed sync` records every source in a per-collection manifest and, with `--prune`, deletes the vectors of documents you removed.
 - **5 embedding providers, 4 vector DBs.** OpenAI · Google · Voyage · Cohere · fastembed. pgvector · Pinecone · Qdrant · Chroma.
 - **Provider-agnostic.** Same flags, same UX, same lockfile shape.
 - **CI-friendly.** Deterministic chunk IDs, exit codes that mean things, no interactive prompts in non-TTY.
@@ -182,6 +183,52 @@ If an input or quoted pattern matches nothing, the command exits as a user/confi
 Unknown extensions are inspected before parsing. Text-like content falls back to the recursive text parser with a warning. Binary content and malformed files with a supported extension fail with a parser error.
 
 `--out-vectors <path>` writes one combined JSONL file in resolved input order. Each row contains source path, chunk identity and text, metadata, model, dimensions, and the vector. The file is written through a temporary path and atomically renamed after every input succeeds; it never contains API keys or stored configuration. Because vectors cannot be reconstructed from the lockfile, this explicit inspection mode embeds every chunk even when ingestion is otherwise up to date. If an export run fails, its temporary file is removed and the next export regenerates all vectors so the final JSONL is complete.
+
+---
+
+## Syncing a collection
+
+`embed` adds and updates. It never notices a document you deleted, so that
+document's vectors stay in the collection forever. `sync` closes the gap: it
+ingests exactly what `embed` would for the same inputs, then reconciles the
+collection against a manifest of every source it has written.
+
+```bash
+# Ingest ./docs into the handbook collection and record its sources
+auto-embed sync ./docs --collection handbook
+
+# Same, and delete the vectors of documents no longer in ./docs
+auto-embed sync ./docs --collection handbook --prune
+
+# See what would be re-embedded, what is stale, and what --prune would delete
+auto-embed sync ./docs --collection handbook --prune --dry-run
+```
+
+`sync` needs one collection name: pass `--collection` or save a default with
+`auto-embed init`. Every input in the run lands in that collection.
+
+How reconciliation works:
+
+- Each run records one entry per source in `.auto-embed/manifests/`, keyed by
+  collection **and** vector DB: the cwd-relative path, content hash, plan hash,
+  chunk IDs, embedding model, and dimensions.
+- A source in the manifest that this run did not visit is reported as missing.
+  With `--prune` its vectors are deleted; without it they are left alone.
+- An input directory that is now empty still reconciles, so deleting a
+  collection's last document and re-running `sync <dir> --prune` removes it. A
+  path that does not exist, or a glob that matches nothing, is still an error.
+- `--prune` deletes exactly the chunk IDs the entry owns, and only after every
+  upsert in this run has succeeded. It never deletes a row it cannot attribute
+  to an entry, and it refuses to run when no manifest exists (exit code `1`)
+  rather than guessing.
+- A source that disappears from one path and appears at another with identical
+  bytes is reported as a likely rename. Nothing is merged: the old entry
+  survives until a `--prune` removes it like any other missing source.
+- The run ends with a summary line: added, updated, unchanged, removed, vectors
+  deleted, and the estimated USD that reusing unchanged chunks avoided.
+
+`sync` writes the same `.auto-embed/*.lock.json` lockfiles as `embed`, so a
+second `sync` over an unchanged tree makes zero provider calls.
 
 ---
 

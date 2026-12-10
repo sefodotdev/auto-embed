@@ -76,4 +76,26 @@ describe("expandInputArgs", () => {
       hint: expect.stringMatching(/path or glob/i),
     });
   });
+
+  it("can accept an existing empty directory, and still rejects a missing path", async () => {
+    await fsp.mkdir(path.join(tmp, "empty"), { recursive: true });
+
+    expect(await expandInputArgs([path.join(tmp, "empty")], tmp, {
+      allowEmptyDirectory: true,
+    })).toEqual([]);
+    await expect(
+      expandInputArgs([path.join(tmp, "empty")], tmp),
+    ).rejects.toThrow(/matched no files/i);
+
+    // A path that does not exist, or a glob that matches nothing, stays an error:
+    // a typo must never be read as "every source is gone".
+    await expect(
+      expandInputArgs([path.join(tmp, "gone")], tmp, { allowEmptyDirectory: true }),
+    ).rejects.toThrow(/matched no files/i);
+    await expect(
+      expandInputArgs([path.join(tmp, "docs", "**", "*.pdf")], tmp, {
+        allowEmptyDirectory: true,
+      }),
+    ).rejects.toThrow(/matched no files/i);
+  });
 });

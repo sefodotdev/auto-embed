@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
@@ -121,6 +121,58 @@ try {
 
   const unmatched = run(["embed", "docs/**/*.pdf", "--dry-run"], 1);
   assert.match(unmatched.stderr, /matched no files/i);
+
+  const syncHelp = run(["sync", "--help"]).stdout;
+  for (const flag of ["--collection", "--prune", "--dry-run", "--force", "--batch-size"]) {
+    assert.match(syncHelp, new RegExp(flag.replace("-", "\\-")));
+  }
+
+  // A sync preview reports the same sources embed would ingest and needs no
+  // provider, no vector DB, and no credentials.
+  const syncPreview = run([
+    "sync",
+    "docs",
+    "--dry-run",
+    "--collection",
+    "smoke",
+    "--db",
+    "chroma",
+    "--provider",
+    "openai",
+    "--model",
+    "text-embedding-3-small",
+    "--chunk-size",
+    "64",
+  ]);
+  assert.match(syncPreview.stdout, /sync summary \(dry run\)/);
+  assert.match(syncPreview.stdout, /3 added, 0 updated, 0 unchanged/);
+  assert.match(syncPreview.stdout, /would add a\.md into smoke/);
+  assert.match(syncPreview.stdout, /saved/);
+  const manifests = await readdir(path.join(tmp, ".auto-embed", "manifests")).catch(() => []);
+  assert.deepEqual(manifests, [], "a dry run must not write a manifest");
+
+  const noCollection = run(["sync", "docs/a.md", "--dry-run", "--db", "chroma"], 1);
+  assert.match(noCollection.stderr, /needs one collection name/i);
+
+  const blindPrune = run(["sync", "docs", "--prune", "--dry-run", "--collection", "smoke"], 1);
+  assert.match(blindPrune.stderr, /no manifest/i);
+  assert.match(blindPrune.stderr, /without --prune/);
+
+  // An existing empty directory is a legal sync source: that is how a collection
+  // whose last document was deleted gets reconciled. `embed` still refuses it.
+  await mkdir(path.join(tmp, "empty-docs"), { recursive: true });
+  const emptySync = run([
+    "sync",
+    "empty-docs",
+    "--dry-run",
+    "--collection",
+    "smoke",
+    "--db",
+    "chroma",
+  ]);
+  assert.match(emptySync.stdout, /sync summary \(dry run\): 0 added/);
+  const emptyEmbed = run(["embed", "empty-docs", "--dry-run"], 1);
+  assert.match(emptyEmbed.stderr, /matched no files/i);
 
   process.stdout.write("CLI smoke tests passed.\n");
 } finally {
