@@ -18,10 +18,12 @@ event `1.2.x` stays supported; from the moment a `2.x` release holds `latest`,
 means an earlier `2.x` minor stops receiving fixes as soon as a later one becomes
 the newest.
 
-A `2.x` artifact obtained any other way — pinned to an exact version, or published
-under a pre-release or staging tag that has not been promoted to `latest` — sits
-under that same rule rather than outside it: it is covered only while it is the
-newest `2.x` carrying `latest`, and installing it early is not a support promise.
+One rule covers every artifact, however it was installed. A `2.x` release is
+supported only once it carries `latest`, and then only while it is the newest such
+release. A `2.x` published under a pre-release or staging tag, or pinned by exact
+version before promotion, is **not** covered: it gets no fixes of its own, and
+installing it early is not a support promise. If you need a fix before the `2.x`
+promotion, the supported line is still `1.2.x`.
 
 Read from the registry if you are unsure which line you are on:
 
@@ -37,9 +39,9 @@ command rather than assuming a bare `npm i` gave you the newest release — and 
 the `npx` form if that is how you invoke the CLI, since an older global copy on
 your `PATH` would otherwise report its own version.
 
-During the interim, both lines are supported and each is patched on its own
-release. A report against `1.2.5` — the version npm currently serves — is fixed
-on a `release/1.2` branch cut from the `v1.2.5` tag and published as `1.2.6`;
+Until that promotion the supported line is `1.2.x`, and that is the only line
+receiving fixes. A report against `1.2.5` — the version npm currently serves — is
+fixed on a `release/1.2` branch cut from the `v1.2.5` tag and published as `1.2.6`;
 `main` is not the source of that patch, and `1.2.6` is not cut from `main`. No
 such branch exists today because no `1.2.x` report is open; it is created from the
 tag when one arrives.
