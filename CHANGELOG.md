@@ -150,8 +150,14 @@ one re-embed (see Breaking).
   collection did not hold, wrote a lockfile claiming them, and a later run
   returned up-to-date with an empty collection. A run whose lockfile names another
   collection now re-embeds every chunk and replaces the destination's rows.
-  Retirement and `pending` are derived only when the lock's target matches the
-  run's, so a stale key in another collection can no longer delete a row here.
+  Retirement intent — the `pending` replacement list and the payload-key check —
+  is derived only when the lock's target matches the run's, so a key that another
+  collection's payload lost can no longer trigger a delete here. That is not a
+  guarantee that a retarget deletes nothing: the stale-ID set (`diff.removed`)
+  still comes from the previous target's lock and is deleted in the destination,
+  because a chunk ID is scoped to its source, not to a collection. On a retarget
+  the run replaces every row anyway, so the destination ends up holding exactly
+  this run's chunks.
   One case is still open: changing only the vector DB while the collection name
   stays the same — a direct `embed` at Chroma and then at pgvector on unchanged
   bytes — is reported `up to date` by the no-work fast path, which returns before
@@ -178,9 +184,12 @@ one re-embed (see Breaking).
   reaches them, but it deletes every row in the collection that the resulting
   manifest does not claim — including rows written by another source or another
   application that shares that collection. Confirm the collection holds nothing
-  else you need before using it. A source you had already retargeted under `1.2.x`
-  (embedded into A and then B) leaves rows in A too, and the upgrade only retires
-  the ones its lockfile still names, so A needs the same cleanup.
+  else you need before using it. Two cases leave rows the upgrade cannot reach:
+  a source you had already retargeted under `1.2.x` (embedded into A and then B)
+  leaves rows in A, since the lockfile now names B; and if the upgrade run itself
+  targets a collection other than the one the legacy lock names (a C chosen now),
+  the cleanup runs against C and the rows in B remain. Clean up each previous
+  target as well.
 - **`--yes` / `-y` is removed** from `embed` and `sync`. It was parsed but never
   read — the CLI is already non-interactive in pipes and CI — so passing it is now
   an unknown-option error.

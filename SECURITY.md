@@ -2,13 +2,15 @@
 
 ## Supported versions
 
-`auto-embed` is moving to the `2.x` line. Once `2.0.0` is published with the
-`latest` dist-tag, only the latest `2.x` minor release receives security fixes.
+`auto-embed` is moving to the `2.x` line. Once a `2.x` release is what
+`npm i @seifkhaled/auto-embed` installs — that is, once `2.0.0` or later carries
+the `latest` dist-tag — only the latest `2.x` minor release receives security
+fixes.
 
 | Version | Supported |
 |---|---|
 | 2.0.x   | Yes, from the release that makes it installable from npm |
-| 1.2.x   | Yes, until `2.0.0` is published with the `latest` dist-tag |
+| 1.2.x   | Yes, until `2.0.0` or later carries the `latest` dist-tag |
 | < 1.2   | No  |
 
 During the interim, both lines are supported and each is patched on its own
