@@ -44,6 +44,15 @@ async function writeLease(
   return file;
 }
 
+/**
+ * Lease files left behind. The epoch floor lives beside them and is bookkeeping,
+ * not a lease: it is meant to persist.
+ */
+async function leaseFiles(): Promise<string[]> {
+  const names = await fsp.readdir(path.join(tmp, ".auto-embed")).catch(() => [] as string[]);
+  return names.filter((name) => name.includes(".run.lock.") && !name.endsWith(".floor"));
+}
+
 /** A pid that is certainly not running: the pid namespace is far below this on Linux and macOS. */
 const DEAD_PID = 2 ** 22;
 
@@ -166,8 +175,7 @@ describe("acquireRunLock", () => {
     await expect(lease.assertHeld()).resolves.toBeUndefined();
     await lease.release();
     await lease.release();
-    const dir = path.join(tmp, ".auto-embed");
-    const names = (await fsp.readdir(dir)).filter((name) => name.includes(".run.lock"));
+    const names = (await leaseFiles());
     expect(names).toEqual([]);
   });
 
@@ -178,10 +186,7 @@ describe("acquireRunLock", () => {
       await lock.release();
     }
     // A released lease is removed rather than left to accumulate.
-    const names = (await fsp.readdir(path.join(tmp, ".auto-embed"))).filter((name) =>
-      name.includes(".run.lock"),
-    );
-    expect(names).toEqual([]);
+    expect(await leaseFiles()).toEqual([]);
   });
 
   it("blocks on a lease held by another process, then reclaims it once that process exits", async () => {
@@ -210,6 +215,29 @@ describe("acquireRunLock", () => {
     }
     const lock = await acquireRunLock(source, { waitMs: 2_000, pollMs: 10 });
     await lock.release();
+  });
+
+  it("never reuses an epoch, even after the directory empties", async () => {
+    const source = path.join(tmp, "doc.md");
+    // A stale lease at 5 lifts the floor past it.
+    await writeLease(source, 5, {
+      version: 1,
+      pid: DEAD_PID,
+      host: os.hostname(),
+      startedAt: new Date().toISOString(),
+      token: "dead",
+    });
+
+    const first = await acquireRunLock(source);
+    await first.release();
+    expect(await leaseFiles()).toEqual([]);
+
+    const second = await acquireRunLock(source);
+    // Empty directory, but the floor remembers: a paused predecessor can never
+    // unlink this lease by number.
+    await second.assertHeld();
+    await second.release();
+    expect(await leaseFiles()).toEqual([]);
   });
 
   it("lets runs of different sources proceed in parallel", async () => {

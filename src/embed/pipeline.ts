@@ -312,8 +312,9 @@ async function runPipelineLocked(input: PipelineInput, runLock: RunLock): Promis
   // current metadata over it. That costs one embedding, once, for the chunks an
   // interrupted run left behind; an ordinary refresh still runs in place.
   const refreshFromLock = sameTarget ? previous?.pendingRefresh ?? [] : [];
+  const refreshFromLockIds = new Set(refreshFromLock);
   const retiresRecoveredRefresh = (id: string): boolean =>
-    refreshFromLock.includes(id) && newIdSet.has(id);
+    refreshFromLockIds.has(id) && newIdSet.has(id);
   const retiredMeta = sameTarget
     ? chunks.filter(
         (c) =>
@@ -433,14 +434,16 @@ async function runPipelineLocked(input: PipelineInput, runLock: RunLock): Promis
       collect: Boolean(input.captureVectors),
       onBatch: (rows) => {
         const commit = commitTail.then(async () => {
+          // Checked for every batch, not only for a delete: an ordinary upsert
+          // overwrites another run's payload on pgvector, and no later check can
+          // put it back. One directory read per batch is the price of never
+          // mutating a collection the lease no longer speaks for.
+          await runLock.assertHeld();
           // On a retarget the destination's payload is unknown, so every row is
           // replaced: a merging upsert over a row some earlier run left there
           // would keep keys this plan does not emit.
           const replace = rows.map((row) => row.id).filter((id) => retargeted || retiredIds.has(id));
           if (replace.length > 0) {
-            // A delete is the one write another run's newer lockfile cannot undo,
-            // so ownership is re-checked here and not only before publication.
-            await runLock.assertHeld();
             // A merging adapter keeps keys of a payload it overwrites, so the old
             // row has to go before the replacement lands. The lockfile already
             // stopped vouching for these IDs above, so an interrupted commit

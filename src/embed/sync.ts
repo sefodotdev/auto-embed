@@ -633,10 +633,13 @@ async function previewSource(args: {
   // What the real run's pipeline compares: the lockfile's chunk set, not the
   // manifest's, is what makes a run a zero-call no-op.
   const lockedIds = new Set(previous.chunks.map((chunk) => chunk.id));
+  // A refresh an earlier run left unfinished is replaced and re-embedded, not
+  // kept, so the preview must not claim its tokens back.
+  const recoveredRefresh = new Set(previous.pendingRefresh ?? []);
   let kept = 0;
   let reused = 0;
   ids.forEach((id, index) => {
-    if (!lockedIds.has(id)) return;
+    if (!lockedIds.has(id) || recoveredRefresh.has(id)) return;
     kept += 1;
     reused += tokens[index] ?? 0;
   });

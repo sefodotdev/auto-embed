@@ -702,6 +702,25 @@ describe("runSync", () => {
     expect(provider.embed).not.toHaveBeenCalled();
   });
 
+  it("previews a recovered refresh as re-embedded, not kept", async () => {
+    await writeSource("a.md", "# A\n\nalpha body text.\n");
+    await runSync(syncInput(["a.md"]));
+    const lockPath = lockfilePathFor(path.join(tmp, "a.md"), tmp);
+    const lock = JSON.parse(await fsp.readFile(lockPath, "utf8"));
+    lock.pendingRefresh = [lock.chunks[0].id];
+    await fsp.writeFile(lockPath, JSON.stringify(lock, null, 2));
+
+    const { provider } = installFakes();
+    const report = await runSync(syncInput(["a.md"], { dryRun: true }));
+
+    // The real run replaces that row, so the preview must not report it as kept
+    // with its tokens saved.
+    expect(report.sources).toEqual([
+      expect.objectContaining({ sourcePath: "a.md", status: "updated", embeddedCount: 1, tokensReused: 0 }),
+    ]);
+    expect(provider.embed).not.toHaveBeenCalled();
+  });
+
   it("does not predict a refusal for a source with no lockfile", async () => {
     await writeSource("a.md", "# A\n\nalpha body text.\n");
     const { db, provider } = installFakes();

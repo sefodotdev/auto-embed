@@ -123,6 +123,35 @@ function leasePath(dir: string, prefix: string, epoch: number): string {
   return path.join(dir, `${prefix}${epoch}`);
 }
 
+/**
+ * The highest epoch ever issued for this source. Epochs must never be reused:
+ * a holder that paused between reading its lease and removing it would otherwise
+ * unlink a successor's lease that happened to land on the same number once the
+ * directory had emptied. The floor file keeps numbering monotonic across an
+ * empty directory; losing it (a deleted `.auto-embed`) loses only the guarantee
+ * that no in-flight run is holding one of its numbers.
+ */
+async function readEpochFloor(dir: string, prefix: string): Promise<number> {
+  try {
+    const raw = await fsp.readFile(path.join(dir, `${prefix}floor`), "utf8");
+    const value = Number(raw.trim());
+    return Number.isInteger(value) && value > 0 ? value : 0;
+  } catch {
+    return 0;
+  }
+}
+
+async function raiseEpochFloor(dir: string, prefix: string, epoch: number): Promise<void> {
+  try {
+    // Written before the claim, so a crash can only skip numbers, never reuse one.
+    await fsp.writeFile(path.join(dir, `${prefix}floor`), String(epoch));
+  } catch (err) {
+    // Failing to record the floor costs the reuse guarantee, not exclusivity:
+    // `open(…, "wx")` still decides who owns this epoch.
+    log.debug(`could not raise the run-lock epoch floor: ${(err as Error).message}`);
+  }
+}
+
 async function readLease(filePath: string, epoch: number): Promise<Lease | undefined> {
   let stat;
   try {
@@ -230,11 +259,13 @@ export async function acquireRunLock(
   for (;;) {
     if (opts.signal?.aborted) throw interruptedError();
     const leases = await listLeases(dir, prefix);
+    // Epochs are monotonic across an emptied directory: see `readEpochFloor`.
+    const next = Math.max(await readEpochFloor(dir, prefix), leases.at(-1)?.epoch ?? 0) + 1;
     const live = leases.filter((lease) => leaseIsLive(lease, Date.now()));
-    const next = (leases.at(-1)?.epoch ?? 0) + 1;
     const mine = leasePath(dir, prefix, next);
 
     if (live.length === 0) {
+      await raiseEpochFloor(dir, prefix, next);
       if (!(await claim(dir, mine, holder))) {
         // Lost the race for that number; re-read, the winner is there now.
         await sleep(pollMs, opts.signal);
