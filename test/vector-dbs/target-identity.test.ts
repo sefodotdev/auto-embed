@@ -1,4 +1,3 @@
-import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { createChromaAdapter } from "../../src/vector-dbs/chroma.js";
 import { targetFingerprint } from "../../src/vector-dbs/identity.js";
@@ -19,11 +18,13 @@ describe("targetIdentity", () => {
     );
   });
 
-  it("separates two local Chroma persist paths by their absolute path", () => {
-    const a = chroma("./chroma-a").targetIdentity?.();
-    const b = chroma("./chroma-b").targetIdentity?.();
-    expect(a).not.toBe(b);
-    expect(a).toBe(`file:${path.resolve("./chroma-a")}`);
+  it("identifies a local Chroma by the endpoint that receives its writes", () => {
+    // A persist path only decides what gets spawned; an already-running daemon
+    // is reused for its endpoint, so two paths that resolve to one endpoint are
+    // one destination — and a path change on a live daemon is not a move.
+    expect(chroma("./chroma-a").targetIdentity?.()).toBe("http://localhost:8000");
+    expect(chroma("./chroma-b").targetIdentity?.()).toBe("http://localhost:8000");
+    expect(chroma("http://localhost:8001").targetIdentity?.()).toBe("http://localhost:8001");
   });
 
   it("treats a scheme-default qdrant port as the client's own default", () => {

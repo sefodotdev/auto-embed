@@ -149,12 +149,13 @@ class ChromaAdapter implements VectorDB {
 
   constructor(private readonly args: ChromaArgs) {
     this.target = parseTarget(args.url);
-    // Resolved here, not lazily: a relative persist path means "under the
-    // directory the run started in", and a later cwd must not change what this
-    // adapter claims to have written to.
-    this.identity = this.target.localPath
-      ? `file:${path.resolve(this.target.localPath)}`
-      : `${this.target.ssl ? "https" : "http"}://${this.target.host}:${this.target.port}`;
+    // The endpoint, for a remote server and for a local one alike. A persist
+    // path does not identify the destination: `--local ./chroma` only decides
+    // what gets spawned when nothing answers on the endpoint, and an already
+    // running daemon is reused for its endpoint regardless of the path it was
+    // started with. Claiming the path as the identity would finger a
+    // destination this adapter does not actually write to.
+    this.identity = `${this.target.ssl ? "https" : "http"}://${this.target.host}:${this.target.port}`;
   }
 
   targetIdentity(): string {

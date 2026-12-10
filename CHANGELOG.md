@@ -9,8 +9,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - **Lockfile schema version 2.** A lockfile now records the destination it wrote
-  to — the adapter plus a fingerprint of the server (host:port, or the persist
-  path for a local Chroma) — a durable `pendingRefresh` intent for metadata
+  to — the adapter plus a fingerprint of the server (host:port, which for a local
+  Chroma is its daemon endpoint) — a durable `pendingRefresh` intent for metadata
   rewrites done in place, and refuses a version it does not understand instead of
   parsing it with a schema that would drop the fields it carries. A version 1
   lockfile is migrated in memory; its `pending` keeps its meaning, and because it
