@@ -353,6 +353,18 @@ describe("resolvePlan with a saved plan", () => {
     expect(plan.collection).toBe("saved");
   });
 
+  it("keeps the plan's collection over a stored default", async () => {
+    const planPath = await writePlan("saved");
+    const plan = await resolvePlan(
+      file,
+      { plan: planPath, collection: "handbook", collectionFromDefaults: true },
+      "text-embedding-3-small",
+      {} as never,
+      "chroma",
+    );
+    expect(plan.collection).toBe("saved");
+  });
+
   it("rejects an illegal explicit --collection before any work", async () => {
     const planPath = await writePlan("saved");
     await expect(

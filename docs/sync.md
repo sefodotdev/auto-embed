@@ -83,8 +83,10 @@ the first run over a source re-embeds it and deletes its superseded rows.
 unchanged, missing and would-be-deleted sources, and touches no provider, vector
 database or manifest. It needs no API key.
 
-Two limits. It does not predict the integrity refusal: a changed model, provider or
-dimension shows as `updated` in a dry run, while the real run exits `5`. And a
+Two limits. It does not predict the integrity refusal: the preview compares the
+model recorded in the manifest, so a changed model shows as `updated` while the
+real run exits `5`, and a provider- or dimension-only change is not compared at
+all (it previews as `unchanged`). And a
 failed upsert leaves the manifest unchanged but may keep already-committed batches
 in the collection; re-running resumes only while the same sources stay in the run —
 a source dropped from the input set before the retry leaves rows the manifest does
