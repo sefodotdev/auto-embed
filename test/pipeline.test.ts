@@ -44,13 +44,20 @@ interface FakeDB {
   writes: { op: "upsert" | "update" | "delete"; ids: string[] }[];
 }
 
-function makeFakeDb(opts: { canUpdateMetadata?: boolean; stored?: Map<string, Record<string, unknown>> } = {}): FakeDB {
+function makeFakeDb(
+  opts: {
+    canUpdateMetadata?: boolean;
+    stored?: Map<string, Record<string, unknown>>;
+    /** The adapter's own name, which is what a lockfile records as its target. */
+    name?: string;
+  } = {},
+): FakeDB {
   const upserts: { collection: string; rows: { id: string }[] }[] = [];
   const metadataUpdates: FakeDB["metadataUpdates"] = [];
   const stored = opts.stored ?? new Map<string, Record<string, unknown>>();
   const writes: FakeDB["writes"] = [];
   const db: FakeDB = {
-    name: "fake-db",
+    name: opts.name ?? "chroma",
     ensureCollection: vi.fn().mockResolvedValue(undefined),
     describeCollection: vi.fn().mockResolvedValue(null),
     // Merging semantics, like Chroma's upsert: a stored row keeps the keys a
@@ -97,9 +104,15 @@ async function setupPipelineWithFakes(
     canUpdateMetadata?: boolean;
     /** Rows the collection already holds, so a second run sees the first one's data. */
     stored?: Map<string, Record<string, unknown>>;
+    /** The adapter's own name; the run's resolved DB name is what it must match. */
+    dbName?: string;
   } = {},
 ) {
-  const db = makeFakeDb({ canUpdateMetadata: hooks.canUpdateMetadata, stored: hooks.stored });
+  const db = makeFakeDb({
+    canUpdateMetadata: hooks.canUpdateMetadata,
+    stored: hooks.stored,
+    name: hooks.dbName,
+  });
   const provider = {
     name: "openai", // must match resolved.provider so the integrity check passes
     defaultModel: "fake-model",
@@ -842,6 +855,53 @@ describe("runPipeline", () => {
     expect(db.writes.filter((w) => w.ids.includes(id)).map((w) => w.op)).toEqual(["delete", "upsert"]);
     expect((await readLockfile(file))?.pending ?? []).toEqual([]);
     expect((await readLockfile(file))?.collection).toBe("second");
+  });
+
+  it("re-embeds when the lockfile names another vector DB for the same collection", async () => {
+    const file = path.join(tmp, "doc.md");
+    await fsp.writeFile(file, "# Guide\n\nKubernetes schedules containers in a cluster.\n");
+    let lock: Lockfile | null = null;
+    {
+      const { runPipeline } = await setupPipelineWithFakes(4, { dbName: "chroma" });
+      const first = await runPipeline({
+        file,
+        config: {},
+        env: {},
+        resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+        overrides: { collection: "docs" },
+      });
+      expect(first.kind).toBe("embedded");
+      lock = await readLockfile(file);
+      expect(lock!.vectorDb).toBe("chroma");
+    }
+
+    // Same source, same collection, another vector DB: the lock describes rows
+    // that only exist in chroma, so nothing this run targets is up to date.
+    vi.resetModules();
+    const { runPipeline, provider, db } = await setupPipelineWithFakes(4, { dbName: "pgvector" });
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    let second: Awaited<ReturnType<typeof runPipeline>>;
+    try {
+      second = await runPipeline({
+        file,
+        config: {},
+        env: {},
+        resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "pgvector" },
+        overrides: { collection: "docs" },
+      });
+      // The summary line names the collection, which did not change, so the run
+      // has to say which DB it moved to.
+      expect(stderr).toHaveBeenCalledWith(expect.stringMatching(/retargeting .*chroma to pgvector/));
+    } finally {
+      stderr.mockRestore();
+    }
+
+    expect(second.kind).toBe("embedded");
+    expect(provider.embed).toHaveBeenCalled();
+    expect(db.upserts.flatMap((u) => u.rows.map((r) => r.id))).toEqual(
+      lock!.chunks.map((c) => c.id),
+    );
+    expect((await readLockfile(file))?.vectorDb).toBe("pgvector");
   });
 
   it("clears a completed checkpoint for a row it deletes", async () => {
