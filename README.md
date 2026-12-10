@@ -410,7 +410,7 @@ Errors print a single human-readable line plus an actionable `hint:`. Use `--ver
 pkill -f "chroma run"
 ```
 
-The fastembed model (`BAAI/bge-small-en-v1.5`) is downloaded once from the Hugging Face hub into a shared user-level cache on first use — about 65 MB. The cache lives at `$XDG_CACHE_HOME/auto-embed` (or `~/.cache/auto-embed`), honours `HF_HOME`, and can be pinned with `AUTO_EMBED_CACHE_DIR`. Set `HF_ENDPOINT` to use a mirror. See [`docs/providers/local.md`](./docs/providers/local.md#model-cache).
+The fastembed model (`BAAI/bge-small-en-v1.5`) is downloaded once from the Hugging Face hub into a shared user-level cache on first use — about 65 MB. The cache lives at `$XDG_CACHE_HOME/auto-embed` (or `~/.cache/auto-embed`), honours `HF_HOME`, and can be pinned with `AUTO_EMBED_CACHE_DIR`. Concurrent first-use runs share one download instead of racing over it. Set `HF_ENDPOINT` to use a mirror. See [`docs/providers/local.md`](./docs/providers/local.md#model-cache).
 
 ---
 

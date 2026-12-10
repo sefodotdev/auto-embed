@@ -47,6 +47,22 @@ one cache. A second run from a different directory reuses the downloaded weights
 instead of downloading again. Set `HF_ENDPOINT` to point fastembed at a mirror if
 `huggingface.co` is unreachable from your network.
 
+Because the cache is shared, two first-use runs started at the same moment (two
+projects, or a script that launches several ingests in parallel) used to download
+the same model into the same directory at once. fastembed writes each file as
+`<name>.part` and renames it into place, so the loser of that race failed with a
+bare `ENOENT`. The download is now serialised with a lock file in
+`<cache>/.locks/`: the first process downloads while the others wait, then every
+process initialises from the completed cache. A process that finds the model
+already cached takes no lock and makes no network request.
+
+A lock left behind by a killed process does not block later runs. A waiter
+clears a lock whose owning process has died on this machine straight away, one
+from another machine sharing the cache after two minutes without a refresh, and
+in any case after 30 minutes — so a wedged holder can never hang the CLI
+indefinitely. The cache directory holds no files you need to manage by hand;
+`rm -rf` on it only costs a re-download.
+
 ## Config keys
 
 | Path | Env var | Notes |
