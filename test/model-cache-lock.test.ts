@@ -547,6 +547,98 @@ describe("model cache lock", () => {
     expect(names.filter((name) => name.includes(".releasing"))).toEqual([]);
   });
 
+  it("removes an unidentifiable lease once reads recover, without blocking release", async () => {
+    // The foreground attempts are bounded, so something has to finish the job
+    // afterwards: left alone, the lease blocks the next run for the whole waitMs.
+    const lock = await acquireModelCacheLock(cacheDir, KEY, { pollMs: 5, waitMs: 1_000 });
+
+    const realReadFile = fsp.readFile;
+    let failing = true;
+    const spy = vi.spyOn(fsp, "readFile").mockImplementation(async (...args: any[]) => {
+      if (failing && String(args[0]).includes(".releasing")) {
+        throw Object.assign(new Error("EIO"), { code: "EIO" });
+      }
+      return (realReadFile as any)(...args);
+    });
+    try {
+      const startedAt = Date.now();
+      await lock.release();
+      expect(Date.now() - startedAt).toBeLessThan(1_000);
+      // While the reads fail the lease stays visible, so exclusion holds.
+      expect(await leaseFiles()).toEqual([`${paths().leasePrefix}1`]);
+
+      failing = false;
+      await vi.waitFor(
+        async () => expect(await leaseFiles()).toEqual([]),
+        { timeout: 4_000, interval: 50 },
+      );
+    } finally {
+      spy.mockRestore();
+    }
+    const names = await fsp.readdir(paths().lockDir).catch(() => [] as string[]);
+    expect(names.filter((name) => name.includes(".releasing"))).toEqual([]);
+  });
+
+  it("stops the heartbeat once the number has been re-claimed", async () => {
+    // Refreshing a number we no longer hold keeps a dead successor looking alive
+    // to waiters on another host.
+    const lock = await acquireModelCacheLock(cacheDir, KEY, {
+      pollMs: 5,
+      waitMs: 1_000,
+      heartbeatMs: 20,
+    });
+    const ourPath = path.join(paths().lockDir, `${paths().leasePrefix}1`);
+    const old = new Date(Date.now() - 120_000);
+    await fsp.writeFile(
+      ourPath,
+      JSON.stringify({
+        pid: process.pid,
+        host: os.hostname(),
+        startedAt: new Date().toISOString(),
+        token: "RIVAL",
+      }),
+    );
+    await fsp.utimes(ourPath, old, old);
+
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    const stat = await fsp.stat(ourPath);
+    expect(stat.mtimeMs).toBeLessThan(old.getTime() + 5_000);
+    await lock.release();
+  });
+
+  it("does not let a second waiter override a replacement that has only just started", async () => {
+    // One wedged holder past the ceiling, then waiters whose patience expires at
+    // different times. The first replaces it; the second must not replace the
+    // healthy replacement just because its own deadline also passed.
+    await writeLease(1, {
+      pid: process.pid,
+      host: os.hostname(),
+      token: "wedged",
+      startedAt: new Date(Date.now() - 60_000).toISOString(),
+    });
+
+    let settled = 0;
+    const first = acquireModelCacheLock(cacheDir, KEY, { pollMs: 5, waitMs: 400 }).then((lock) => {
+      settled += 1;
+      return lock;
+    });
+    const second = acquireModelCacheLock(cacheDir, KEY, { pollMs: 5, waitMs: 600 }).then((lock) => {
+      settled += 1;
+      return lock;
+    });
+
+    // The replacement starts at ~400 ms. The second waiter's own patience is over
+    // by 600 ms, but the replacement is only 200 ms old there, so it must not be
+    // replaced in turn. Its own ceiling lands at ~1000 ms.
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    expect(settled).toBe(1);
+
+    await (await first).release();
+    const secondLock = await second;
+    await secondLock.release();
+    expect(settled).toBe(2);
+  });
+
   it("keeps an unidentifiable lease under its live name so it still excludes", async () => {
     // A lease parked under the `.releasing` name is invisible to listLeases, so
     // it can no longer stop a third process taking the number while its owner is

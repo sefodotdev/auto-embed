@@ -67,9 +67,12 @@ running, so a waiting process takes the next number and simply outranks an
 abandoned lease instead of deleting a file another process might have just
 created. A holder killed on this machine is outranked as soon as its pid is
 gone; a holder on another machine sharing the cache, after two minutes without
-a heartbeat; and any holder after 30 minutes, so a wedged download can never
-hang the CLI indefinitely. The cache directory holds no files you need to manage
-by hand; `rm -rf` on it only costs a re-download.
+a heartbeat; and any holder that has itself held the lease for over 30 minutes,
+so a wedged download can never hang the CLI indefinitely. That ceiling measures
+the holder's tenure rather than the waiter's patience: one wedged download is
+replaced once, and the replacement is not replaced in turn until it too has run
+past 30 minutes. The cache directory holds no files you need to manage by hand;
+`rm -rf` on it only costs a re-download.
 
 ## Config keys
 

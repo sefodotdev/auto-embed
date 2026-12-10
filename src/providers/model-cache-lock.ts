@@ -112,6 +112,17 @@ function leaseIsLive(lease: Lease, staleMs: number, now: number): boolean {
   return age < staleMs;
 }
 
+/**
+ * How long the holder itself has held the lease. Tenure runs from when the lease
+ * was claimed, not from its last heartbeat: a wedged download keeps a fresh
+ * heartbeat while making no progress, and that is exactly the holder `waitMs`
+ * exists to override. An unparseable start falls back to the file's mtime.
+ */
+function leaseTenure(lease: Lease, now: number): number {
+  const startedAt = lease.holder ? Date.parse(lease.holder.startedAt) : Number.NaN;
+  return now - (Number.isFinite(startedAt) ? startedAt : lease.mtimeMs);
+}
+
 /** Only a missing file means "no lease"; any other errno is a real failure. */
 function isMissing(err: unknown): boolean {
   return (err as NodeJS.ErrnoException)?.code === "ENOENT";
@@ -186,6 +197,10 @@ async function claimEpoch(dir: string, prefix: string, epoch: number, holder: Lo
     if (code === "EEXIST") return false;
     throw err;
   }
+  // Tenure starts when the lease is taken, not when this process started looking:
+  // a waiter that finally claims after queueing is a fresh holder, and the next
+  // waiter must judge its tenure from here rather than inherit our whole wait.
+  holder.startedAt = new Date().toISOString();
   try {
     await handle.writeFile(JSON.stringify(holder));
   } catch (err) {
@@ -208,6 +223,44 @@ const OWNERSHIP_READ_ATTEMPTS = 3;
 const OWNERSHIP_READ_BACKOFF_MS = 20;
 /** Bounded so an unreadable lease cannot make the removal path spin. */
 const OWNERSHIP_REMOVAL_ATTEMPTS = 2;
+/** Bounds the last-resort cleanup: ~5 s of retries once the caller has moved on. */
+const LATE_CLEANUP_INTERVAL_MS = 250;
+const LATE_CLEANUP_ATTEMPTS = 20;
+
+type LeaseRemoval = "removed" | "absent" | "not-ours" | "unknown";
+
+/** One cleanup per lease-and-holder, however often the removal path runs. */
+const lateCleanups = new Set<string>();
+
+/**
+ * Retry dropping our own lease after the foreground attempts could not identify
+ * it. The lease stays under its live name meanwhile — which is what keeps the
+ * number excluding other waiters — and this only makes sure it is gone once the
+ * reads recover. Unreferenced and bounded, so it never holds the process open and
+ * `release()` never waits on a recovery that may never come.
+ */
+function scheduleOwnLeaseRemoval(
+  dir: string,
+  prefix: string,
+  epoch: number,
+  holder: LockHolder,
+): void {
+  const key = `${leasePath(dir, prefix, epoch)}::${holder.token}`;
+  if (lateCleanups.has(key)) return;
+  lateCleanups.add(key);
+  let attempts = 0;
+  const timer = setInterval(() => {
+    attempts += 1;
+    void (async () => {
+      const outcome = await removeOwnLease(dir, prefix, epoch, holder, false);
+      if (outcome !== "unknown" || attempts >= LATE_CLEANUP_ATTEMPTS) {
+        clearInterval(timer);
+        lateCleanups.delete(key);
+      }
+    })();
+  }, LATE_CLEANUP_INTERVAL_MS);
+  timer.unref();
+}
 
 /**
  * The lease `<prefix><epoch>` is ours only if its content carries our token. A
@@ -244,8 +297,10 @@ async function removeOwnLease(
   prefix: string,
   epoch: number,
   holder: LockHolder,
-): Promise<void> {
+  scheduleLate = true,
+): Promise<LeaseRemoval> {
   const numbered = leasePath(dir, prefix, epoch);
+  let outcome: LeaseRemoval = "unknown";
 
   // An inconclusive read must never take the lease out of exclusion: `listLeases`
   // ignores the `.releasing` name, so a lease parked there can no longer keep a
@@ -259,20 +314,30 @@ async function removeOwnLease(
     } catch {
       // Unreadable under its live name: touch nothing. Whatever it is, leaving it
       // there keeps the number excluding other waiters.
-      return;
+      outcome = "unknown";
+      break;
     }
     // Empty or torn content cannot prove ownership either. Our own write is the
     // only way this file is empty, but a rival can prune and re-claim the number
     // between our open and this check, so an empty path is not proof.
-    if (!current || !current.holder || current.holder.token !== holder.token) return;
+    if (!current) {
+      outcome = "absent";
+      break;
+    }
+    if (!current.holder || current.holder.token !== holder.token) {
+      outcome = "not-ours";
+      break;
+    }
 
     const claimed = `${numbered}.${holder.token}.releasing.${attempt}`;
     try {
       await fsp.rename(numbered, claimed);
     } catch (err) {
-      if (isMissing(err)) return;
-      log.debug(`could not take the model download lease for removal: ${(err as Error).message}`);
-      return;
+      outcome = isMissing(err) ? "absent" : "unknown";
+      if (!isMissing(err)) {
+        log.debug(`could not take the model download lease for removal: ${(err as Error).message}`);
+      }
+      break;
     }
 
     let moved: Lease | undefined;
@@ -284,7 +349,8 @@ async function removeOwnLease(
 
     if (moved?.holder?.token === holder.token) {
       await fsp.rm(claimed, { force: true }).catch(() => {});
-      return;
+      outcome = "removed";
+      break;
     }
 
     // Either a rival re-claimed the number between our read and the rename, or
@@ -301,14 +367,26 @@ async function removeOwnLease(
         `could not restore the model download lease at ${numbered}; ` +
           `left it at ${claimed} (${(err as Error).message})`,
       );
-      return;
+      outcome = "unknown";
+      break;
     }
     await fsp.rm(claimed, { force: true }).catch(() => {});
 
-    if (moved?.holder) return; // a confirmed rival: restored, and not ours to touch
+    if (moved?.holder) {
+      outcome = "not-ours"; // a confirmed rival: restored, and not ours to touch
+      break;
+    }
     // Inconclusive: the file is back under its live name, so try to identify it
     // again rather than leaving our own released lease blocking the next run.
+    outcome = "unknown";
   }
+
+  // Still unidentifiable after the foreground attempts. The lease is under its
+  // live name, which is what keeps the number excluding other waiters, so it is
+  // safe to leave while reads fail — but something has to remove it once they
+  // recover, or it blocks the next run for the whole `waitMs`.
+  if (outcome === "unknown" && scheduleLate) scheduleOwnLeaseRemoval(dir, prefix, epoch, holder);
+  return outcome;
 }
 
 /**
@@ -354,12 +432,19 @@ const NO_LOCK: ModelLock = { async release() {} };
  * epoch are separated by the exclusive create. That keeps reclamation free of
  * the check-then-delete race a "is it stale? then unlink it" scheme has.
  *
- * A holder heartbeats its lease while it works. A waiter takes the next epoch
- * only when no lease above it is live, so a holder that was killed, or one on
- * another machine whose heartbeat went quiet for `staleMs`, frees the queue
- * without any timeout being reached. `waitMs` remains as the last resort for a
- * holder that is alive but wedged: after that the waiter claims the next epoch
- * anyway and says so, so no holder can hang the CLI forever.
+ * A holder heartbeats its lease while it works, and only while the token on disk
+ * is still its own. A waiter takes the next epoch only when no lease above it is
+ * live, so a holder that was killed, or one on another machine whose heartbeat
+ * went quiet for `staleMs`, frees the queue without any timeout being reached.
+ *
+ * `waitMs` remains as the last resort for a holder that is alive but wedged. It
+ * bounds the *holder's tenure*, not the waiter's patience: a waiter may replace
+ * the current holder only once that holder has itself held the lease for longer
+ * than `waitMs`. So one wedged download is replaced exactly once — the
+ * replacement is a fresh holder and is not replaced in turn until it too has run
+ * past the ceiling — and no holder can hang the CLI forever. The bound is
+ * therefore "a download runs for at most `waitMs` before another process may
+ * take over", measured from when each holder claimed.
  *
  * Returns a no-op lock when the cache directory is not writable: the model is
  * either already there (init downloads nothing) or init reports the real
@@ -461,11 +546,17 @@ export async function acquireModelCacheLock(
       opts.onWait?.(Date.now() - startedAt);
     }
 
-    if (Date.now() >= startedAt + waitMs) {
-      const oldest = live[0]!;
+    // The deadline is the current holder's tenure, not this waiter's patience.
+    // Judged by patience, every waiter queued behind one wedged writer would
+    // reach its own deadline in turn and claim a higher epoch each time, so a
+    // healthy replacement that had only just started could be replaced again.
+    // The holder is the highest live lease, so its tenure is what an override
+    // has to justify.
+    const head = live.at(-1)!;
+    if (Date.now() >= startedAt + waitMs && leaseTenure(head, Date.now()) >= waitMs) {
       log.warn(
         `model download lease held for over ${Math.round(waitMs / 1000)}s ` +
-          `(pid ${oldest.holder?.pid ?? "unknown"} on ${oldest.holder?.host ?? "unknown host"}); ` +
+          `(pid ${head.holder?.pid ?? "unknown"} on ${head.holder?.host ?? "unknown host"}); ` +
           "overriding it",
       );
       try {
@@ -488,9 +579,20 @@ export async function acquireModelCacheLock(
   await pruneOlderLeases(lockDir, prefix, myEpoch, staleMs);
   if (overrode) log.warn(`overrode the model download lease at ${myPath()}`);
 
+  // Refresh the lease we hold, and only that: a number we were pruned out of is
+  // someone else's lease now, and touching it would keep a dead successor looking
+  // alive to waiters on another host. A lease that is no longer ours stops the
+  // heartbeat instead.
   const heartbeat = setInterval(() => {
-    const now = new Date();
-    void fsp.utimes(myPath(), now, now).catch(() => {});
+    void (async () => {
+      const current = await readLease(myPath(), myEpoch).catch(() => undefined);
+      if (!current || current.holder?.token !== holder.token) {
+        clearInterval(heartbeat);
+        return;
+      }
+      const now = new Date();
+      await fsp.utimes(myPath(), now, now).catch(() => {});
+    })();
   }, heartbeatMs);
   heartbeat.unref();
 
