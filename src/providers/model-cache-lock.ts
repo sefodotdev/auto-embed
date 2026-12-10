@@ -206,6 +206,8 @@ async function claimEpoch(dir: string, prefix: string, epoch: number, holder: Lo
 
 const OWNERSHIP_READ_ATTEMPTS = 3;
 const OWNERSHIP_READ_BACKOFF_MS = 20;
+/** Bounded so an unreadable lease cannot make the removal path spin. */
+const OWNERSHIP_REMOVAL_ATTEMPTS = 2;
 
 /**
  * The lease `<prefix><epoch>` is ours only if its content carries our token. A
@@ -243,61 +245,69 @@ async function removeOwnLease(
   epoch: number,
   holder: LockHolder,
 ): Promise<void> {
-  let current: Lease | undefined;
-  try {
-    current = await readOwnLeaseWithRetry(leasePath(dir, prefix, epoch), epoch);
-  } catch {
-    // Still unreadable after the retries: an inconclusive read cannot prove the
-    // file is ours, so leave it. It names our own live pid, so it blocks until
-    // this process exits rather than ageing out; deleting on a guess is worse.
-    return;
-  }
-  // Empty or torn content cannot prove ownership either. Our own write is the
-  // only way this file is empty, but a rival can prune and re-claim the number
-  // between our open and this check, so an empty path is not proof.
-  if (!current || !current.holder || current.holder.token !== holder.token) return;
-
   const numbered = leasePath(dir, prefix, epoch);
-  const claimed = `${numbered}.${holder.token}.releasing`;
-  try {
-    await fsp.rename(numbered, claimed);
-  } catch (err) {
-    if (isMissing(err)) return;
-    log.debug(`could not take the model download lease for removal: ${(err as Error).message}`);
-    return;
-  }
 
-  let moved: Lease | undefined;
-  try {
-    moved = await readOwnLeaseWithRetry(claimed, epoch);
-  } catch {
-    // Still unreadable after the retries, so we cannot tell whose lease this is.
-    // Leave it aside: restoring it on a guess would put a lease naming our own
-    // pid back under the live number, and `release()` has already stopped the
-    // heartbeat, so same-host acquirers would wait out the whole `waitMs`.
-    log.debug(`left the model download lease at ${claimed}: it could not be read back`);
-    return;
-  }
-  if (moved?.holder?.token === holder.token) {
-    await fsp.rm(claimed, { force: true }).catch(() => {});
-    return;
-  }
+  // An inconclusive read must never take the lease out of exclusion: `listLeases`
+  // ignores the `.releasing` name, so a lease parked there can no longer keep a
+  // third process from taking the number while its owner is still initialising.
+  // So a moved lease that cannot be identified is put back, and the whole
+  // attempt is retried to find out whether it was ours after all.
+  for (let attempt = 1; attempt <= OWNERSHIP_REMOVAL_ATTEMPTS; attempt += 1) {
+    let current: Lease | undefined;
+    try {
+      current = await readOwnLeaseWithRetry(numbered, epoch);
+    } catch {
+      // Unreadable under its live name: touch nothing. Whatever it is, leaving it
+      // there keeps the number excluding other waiters.
+      return;
+    }
+    // Empty or torn content cannot prove ownership either. Our own write is the
+    // only way this file is empty, but a rival can prune and re-claim the number
+    // between our open and this check, so an empty path is not proof.
+    if (!current || !current.holder || current.holder.token !== holder.token) return;
 
-  // The number was re-claimed between our read and the rename, so what we moved
-  // is the rival's. Put it back without overwriting whoever holds the name now,
-  // and only drop our copy once the rival's lease is reachable again.
-  try {
-    await fsp.link(claimed, numbered);
+    const claimed = `${numbered}.${holder.token}.releasing.${attempt}`;
+    try {
+      await fsp.rename(numbered, claimed);
+    } catch (err) {
+      if (isMissing(err)) return;
+      log.debug(`could not take the model download lease for removal: ${(err as Error).message}`);
+      return;
+    }
+
+    let moved: Lease | undefined;
+    try {
+      moved = await readOwnLeaseWithRetry(claimed, epoch);
+    } catch {
+      moved = undefined;
+    }
+
+    if (moved?.holder?.token === holder.token) {
+      await fsp.rm(claimed, { force: true }).catch(() => {});
+      return;
+    }
+
+    // Either a rival re-claimed the number between our read and the rename, or
+    // the read was inconclusive. Both restore the file under the numbered name,
+    // which `link()` refuses to do if that name is taken again — it fails rather
+    // than overwriting whoever holds it now.
+    try {
+      await fsp.link(claimed, numbered);
+    } catch (err) {
+      // The number was claimed again while it was held aside. Our copy is the
+      // only thing left that could still exclude its owner, so it stays; it just
+      // cannot be seen under the numbered name until that lease goes away.
+      log.warn(
+        `could not restore the model download lease at ${numbered}; ` +
+          `left it at ${claimed} (${(err as Error).message})`,
+      );
+      return;
+    }
     await fsp.rm(claimed, { force: true }).catch(() => {});
-  } catch (err) {
-    // The number was claimed again while we held it aside. Leave our copy alone:
-    // unlinking it would be exactly the check-then-delete the rename exists to
-    // avoid, and this path needs our own lease to have been pruned while we were
-    // still releasing, so it is at most one stray file.
-    log.warn(
-      `could not restore the model download lease at ${numbered}; ` +
-        `left it at ${claimed} (${(err as Error).message})`,
-    );
+
+    if (moved?.holder) return; // a confirmed rival: restored, and not ours to touch
+    // Inconclusive: the file is back under its live name, so try to identify it
+    // again rather than leaving our own released lease blocking the next run.
   }
 }
 

@@ -547,6 +547,33 @@ describe("model cache lock", () => {
     expect(names.filter((name) => name.includes(".releasing"))).toEqual([]);
   });
 
+  it("keeps an unidentifiable lease under its live name so it still excludes", async () => {
+    // A lease parked under the `.releasing` name is invisible to listLeases, so
+    // it can no longer stop a third process taking the number while its owner is
+    // still initialising. Unreadable means unknown, not "nobody holds it".
+    const lock = await acquireModelCacheLock(cacheDir, KEY, { pollMs: 5, waitMs: 1_000 });
+    const ourPath = path.join(paths().lockDir, `${paths().leasePrefix}1`);
+
+    const realReadFile = fsp.readFile;
+    const spy = vi.spyOn(fsp, "readFile").mockImplementation(async (...args: any[]) => {
+      if (String(args[0]).includes(".releasing")) {
+        throw Object.assign(new Error("EIO"), { code: "EIO" });
+      }
+      return (realReadFile as any)(...args);
+    });
+    try {
+      await lock.release();
+    } finally {
+      spy.mockRestore();
+    }
+
+    const names = await fsp.readdir(paths().lockDir).catch(() => [] as string[]);
+    expect(names.filter((name) => name.includes(".releasing"))).toEqual([]);
+    const raw = await fsp.readFile(ourPath, "utf8").catch(() => null);
+    expect(raw).not.toBeNull();
+    expect(JSON.parse(raw!).pid).toBe(process.pid);
+  });
+
   it("does not strand the lease it just claimed when the re-read fails", async () => {
     // The claim creates <lease.N> carrying our own pid, which stays live for as
     // long as this process runs. If the post-claim re-read throws without
