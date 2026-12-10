@@ -64,12 +64,13 @@ describe("targetIdentity", () => {
     expect(identity).not.toContain("secret-key");
   });
 
-  it("keeps pgvector's credentials out of the identity but keeps host and database", () => {
+  it("keeps pgvector's credentials out of the identity but keeps the destination", () => {
     const db = createPgvectorAdapter({ url: "postgres://ada:hunter2@db.internal:5432/vectors" });
     const identity = db.targetIdentity?.();
-    expect(identity).toBe("postgres://db.internal:5432/vectors");
+    // The role is part of the destination — unqualified names resolve through
+    // `search_path`, which starts at `"$user"` — but the password never is.
+    expect(identity).toBe("postgres://ada@db.internal:5432/vectors");
     expect(identity).not.toContain("hunter2");
-    expect(identity).not.toContain("ada");
   });
 
   it("folds pgvector's query-based addressing into the identity", () => {
@@ -113,29 +114,92 @@ describe("targetFingerprint", () => {
     expect(targetFingerprint(impostor)).not.toBe(targetFingerprint(db));
   });
 
-  it("names the database a pgvector URL will really connect to", () => {
+  it("resolves a pgvector destination the way pg resolves it", () => {
     // `pg` falls back to PGDATABASE and then the user name, so a URL without a
     // path sends two roles to two different databases under one fingerprint.
-    expect(createPgvectorAdapter({ url: "postgres://alice@db" }).targetIdentity?.()).toBe(
-      "postgres://db:5432/alice",
+    expect(createPgvectorAdapter({ url: "postgres://alice@db", env: {} }).targetIdentity?.()).toBe(
+      "postgres://alice@db:5432/alice",
     );
-    expect(createPgvectorAdapter({ url: "postgres://bob@db" }).targetIdentity?.()).not.toBe(
-      createPgvectorAdapter({ url: "postgres://alice@db" }).targetIdentity?.(),
-    );
+    expect(
+      createPgvectorAdapter({ url: "postgres://bob@db", env: {} }).targetIdentity?.(),
+    ).not.toBe(createPgvectorAdapter({ url: "postgres://alice@db", env: {} }).targetIdentity?.());
     expect(
       createPgvectorAdapter({ url: "postgres://alice@db", env: { PGDATABASE: "handbook" } })
         .targetIdentity?.(),
-    ).toBe("postgres://db:5432/handbook");
+    ).toBe("postgres://alice@db:5432/handbook");
     // An explicit path wins over the environment, as it does in `pg`.
     expect(
       createPgvectorAdapter({ url: "postgres://alice@db/docs", env: { PGDATABASE: "handbook" } })
         .targetIdentity?.(),
-    ).toBe("postgres://db:5432/docs");
+    ).toBe("postgres://alice@db:5432/docs");
     expect(
-      createPgvectorAdapter({ url: "postgres://alice@db/docs" }).targetIdentity?.(),
+      createPgvectorAdapter({ url: "postgres://alice@db/docs", env: {} }).targetIdentity?.(),
     ).not.toBe(
-      createPgvectorAdapter({ url: "postgres://alice@db/api" }).targetIdentity?.(),
+      createPgvectorAdapter({ url: "postgres://alice@db/api", env: {} }).targetIdentity?.(),
     );
+  });
+
+  it("keeps a role's own schema out of another role's identity", () => {
+    // The table name is unqualified and `search_path` starts at `"$user"`, so two
+    // roles can own a same-named table in different schemas on one database.
+    expect(
+      createPgvectorAdapter({ url: "postgres://alice@db:5432/vectors", env: {} })
+        .targetIdentity?.(),
+    ).not.toBe(
+      createPgvectorAdapter({ url: "postgres://bob@db:5432/vectors", env: {} })
+        .targetIdentity?.(),
+    );
+  });
+
+  it("takes the pgvector port and user from the environment pg reads", () => {
+    const base = createPgvectorAdapter({ url: "postgres://db/vectors", env: {} });
+    expect(base.targetIdentity?.()).toContain(":5432/");
+    expect(
+      createPgvectorAdapter({ url: "postgres://db/vectors", env: { PGPORT: "5433" } })
+        .targetIdentity?.(),
+    ).not.toBe(base.targetIdentity?.());
+    // A URL port wins over PGPORT.
+    expect(
+      createPgvectorAdapter({
+        url: "postgres://db:5999/vectors",
+        env: { PGPORT: "5433" },
+      }).targetIdentity?.(),
+    ).toContain(":5999/");
+    // With no user anywhere, `pg` connects as the platform user and the database
+    // fallback is that same name — two different PGUSERs must not share it.
+    expect(
+      createPgvectorAdapter({ url: "postgres://db", env: { PGUSER: "alice" } }).targetIdentity?.(),
+    ).not.toBe(
+      createPgvectorAdapter({ url: "postgres://db", env: { PGUSER: "bob" } }).targetIdentity?.(),
+    );
+  });
+
+  it("ignores pgvector session parameters that are not addressing", () => {
+    // A changed `application_name` is the same server and the same table: making
+    // it a destination move would skip deleting rows the new plan dropped.
+    expect(
+      createPgvectorAdapter({
+        url: "postgres://db/vectors?application_name=ingest-a",
+        env: {},
+      }).targetIdentity?.(),
+    ).toBe(
+      createPgvectorAdapter({
+        url: "postgres://db/vectors?application_name=ingest-b",
+        env: {},
+      }).targetIdentity?.(),
+    );
+    // A parameter that can redirect the connection is part of it.
+    expect(
+      createPgvectorAdapter({ url: "postgres://db/vectors?host=/var/run/postgresql", env: {} })
+        .targetIdentity?.(),
+    ).not.toBe(
+      createPgvectorAdapter({ url: "postgres://db/vectors", env: {} }).targetIdentity?.(),
+    );
+    // Nor does a password ever reach the identity.
+    expect(
+      createPgvectorAdapter({ url: "postgres://db/vectors?password=hunter2", env: {} })
+        .targetIdentity?.(),
+    ).not.toContain("hunter2");
   });
 
   it("falls back to the adapter name for an adapter that reports no identity", () => {

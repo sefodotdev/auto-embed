@@ -55,9 +55,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   where `localhost` lands — it may answer `::1`, where a second listener on the
   same port serves another database. Folding any spelling into another would let
   a run report that destination up to date and write nothing; respelling a host
-  instead re-embeds once. A pgvector URL without a database path fingerprints the
-  database `pg` will really connect to (`PGDATABASE`, then the user name), so two
-  roles no longer share one identity.
+  instead re-embeds once. A pgvector destination is resolved the way `pg` resolves
+  it — the URL's user, port and database, then `PGUSER`, `PGPORT` and
+  `PGDATABASE`, then the platform user — and the role is part of it, because
+  unqualified table names resolve through `search_path`, which starts at
+  `"$user"`. Session parameters that move neither the connection nor the
+  namespace (`application_name`, timeouts) stay out of it, so changing one is not
+  a destination move.
+- A source whose rows a sweep or a prune deleted no longer keeps a checkpoint
+  claiming them: a retried run embeds them again instead of resuming past rows
+  that are gone.
+- The run-lock epoch floor is written on the first acquisition too, so a
+  directory that has just been created can never issue epoch `1` twice.
+- A prune unlinks a lockfile under the source's lease, the same one `runPipeline`
+  holds while publishing, instead of in the gap between a read and an `rm`.
 
 ## 2.0.0 — 2026-12-10
 

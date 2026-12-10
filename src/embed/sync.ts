@@ -5,6 +5,7 @@ import { countTokensSync, primeTokenizer } from "../chunker/tokens.js";
 import { Config } from "../config/index.js";
 import { EmbeddingProviderName, MODEL_DIMENSIONS, VectorDbName } from "../config/schema.js";
 import { AutoEmbedError, ExitCode } from "../errors.js";
+import { forgetCompletedChunks } from "../job-state.js";
 import { log } from "../log.js";
 import {
   hashFile,
@@ -26,6 +27,7 @@ import { estimateCost } from "../util/cost.js";
 import { targetFingerprint } from "../vector-dbs/identity.js";
 import { resolveVectorDb, VectorDB } from "../vector-dbs/index.js";
 import { lockfileIntegrityCheck, runPipeline } from "./pipeline.js";
+import { acquireRunLock } from "./run-lock.js";
 
 export interface SyncFileInput {
   file: string;
@@ -302,6 +304,10 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
             });
             await db.deleteByIds(input.collection, candidate.ids);
             report.vectorsDeleted += candidate.ids.length;
+            // A checkpoint that still lists a deleted row makes a later run skip
+            // it: the row was written, then removed here, and the resume would
+            // neither embed it again nor notice it is gone.
+            await forgetCompletedChunks(candidate.source.sourcePath, candidate.ids);
           }
           pruned.add(candidate.source.sourcePath);
           report.pruned.push({
@@ -314,14 +320,7 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
           // lockfile for another destination is that destination's record — and
           // possibly its only record of an interrupted refresh — so it stays.
           if (dropLocks.get(candidate.source.sourcePath)) {
-            // Re-read: the decision was taken before the first delete, and a
-            // source that came back and was published for another destination in
-            // between leaves a lockfile this prune never looked at. Unlinking it
-            // would erase that destination's refresh intent.
-            const current = await readLockfile(candidate.source.sourcePath, baseDir);
-            if (current !== null && lockBelongsTo(current, input, runTarget)) {
-              await fsp.rm(lockfilePathFor(candidate.source.sourcePath, baseDir), { force: true });
-            }
+            await dropLockfile(candidate.source.sourcePath, input, runTarget, baseDir);
           }
           await persist(
             [...visitedEntries, ...missingEntries.filter((e) => !pruned.has(e.sourcePath))],
@@ -357,7 +356,7 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
       for (const id of entry.chunkIds) prunedIds.add(id);
     }
     const orphans = await scanOrphans(input, claimed, prunedIds);
-    report.orphans = orphans.groups;
+    report.orphans = orphans.groups.map(({ sourcePath, vectors }) => ({ sourcePath, vectors }));
     report.orphanVectors = orphans.ids.length + orphans.nativeIds.length;
     const orphanCount = report.orphanVectors;
     if (!input.dryRun && orphanCount > 0) {
@@ -382,6 +381,13 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
         }
       } finally {
         await db.close?.();
+      }
+      // Whatever checkpoint vouched for a swept row is dropped with it: a later
+      // run of that source would otherwise resume past a row this sweep removed
+      // and publish a lockfile certifying it.
+      for (const group of orphans.groups) {
+        if (group.sourcePath === null) continue;
+        await forgetCompletedChunks(path.resolve(baseDir, group.sourcePath), group.ids);
       }
       // A source whose rows were all deleted still has a lockfile claiming
       // them. Left in place, the source would come back as "up to date" and be
@@ -412,7 +418,7 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
           );
           continue;
         }
-        await fsp.rm(lockfilePathFor(group.sourcePath, baseDir), { force: true });
+        await dropLockfile(group.sourcePath, input, orphanTarget, baseDir);
       }
     }
   }
@@ -570,6 +576,42 @@ async function destinationFingerprint(input: SyncInput): Promise<string | undefi
  * entitled to drop: it may be that other destination's only record of a refresh
  * that has to be repaired rather than merged over.
  */
+/**
+ * Remove a lockfile this run has decided is its own — under the source's lease.
+ *
+ * The lease is what makes the decision still true at the unlink: it is the same
+ * one `runPipeline` holds while it publishes, so no other destination can
+ * replace the file between the read and the `rm`. Without it the window is the
+ * gap between two syscalls, and what it can destroy is another destination's
+ * only record of an interrupted refresh. When the lease cannot be taken this run
+ * leaves the lockfile; keeping a stale file is recoverable, losing that record
+ * is not.
+ */
+async function dropLockfile(
+  sourcePath: string,
+  input: SyncInput,
+  target: string | undefined,
+  baseDir: string,
+): Promise<void> {
+  let lease;
+  try {
+    lease = await acquireRunLock(sourcePath, { waitMs: 2_000, pollMs: 25 });
+  } catch (err) {
+    log.warn(
+      `${sourcePath}: another run holds its lease (${(err as Error).message}); leaving its lockfile in place.`,
+    );
+    return;
+  }
+  try {
+    const current = await readLockfile(sourcePath, baseDir);
+    if (current !== null && lockBelongsTo(current, input, target)) {
+      await fsp.rm(lockfilePathFor(sourcePath, baseDir), { force: true });
+    }
+  } finally {
+    await lease.release();
+  }
+}
+
 function lockBelongsTo(
   lock: { vectorDb: string; collection: string; target?: string },
   input: SyncInput,
@@ -745,7 +787,7 @@ async function scanOrphans(
   ids: string[];
   /** Rows the adapter stored under its own id; deleted by that id, not a chunk id. */
   nativeIds: Array<string | number>;
-  groups: { sourcePath: string | null; vectors: number }[];
+  groups: { sourcePath: string | null; vectors: number; ids: string[] }[];
 }> {
   const db = await resolveVectorDb({
     db: input.resolved.db,
@@ -764,16 +806,18 @@ async function scanOrphans(
     const rows = await db.scan(input.collection);
     const ids: string[] = [];
     const nativeIds: Array<string | number> = [];
-    const bySource = new Map<string | null, number>();
+    const bySource = new Map<string | null, string[]>();
     for (const row of rows) {
       if (claimed.has(row.id) || excluded.has(row.id)) continue;
       if (row.nativeId !== undefined) nativeIds.push(row.nativeId);
       else ids.push(row.id);
       const key = row.sourcePath ?? null;
-      bySource.set(key, (bySource.get(key) ?? 0) + 1);
+      const group = bySource.get(key) ?? [];
+      group.push(row.id);
+      bySource.set(key, group);
     }
     const groups = [...bySource.entries()]
-      .map(([sourcePath, vectors]) => ({ sourcePath, vectors }))
+      .map(([sourcePath, groupIds]) => ({ sourcePath, vectors: groupIds.length, ids: groupIds }))
       .sort((a, b) => (a.sourcePath ?? "\uffff").localeCompare(b.sourcePath ?? "\uffff"));
     return { ids, nativeIds, groups };
   } finally {

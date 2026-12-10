@@ -144,6 +144,10 @@ async function readEpochFloor(dir: string, prefix: string): Promise<number> {
 async function raiseEpochFloor(dir: string, prefix: string, epoch: number): Promise<void> {
   try {
     // Written before the claim, so a crash can only skip numbers, never reuse one.
+    // The directory is created here: the claim creates it too, and a floor that
+    // could not be written on the very first acquisition lets the second one
+    // reuse epoch 1 in a directory that has just been emptied.
+    await fsp.mkdir(dir, { recursive: true });
     await fsp.writeFile(path.join(dir, `${prefix}floor`), String(epoch));
   } catch (err) {
     // Failing to record the floor costs the reuse guarantee, not exclusivity:

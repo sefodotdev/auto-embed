@@ -1,3 +1,4 @@
+import os from "node:os";
 import { AutoEmbedError, ExitCode } from "../errors.js";
 import { Embedded } from "../embed/engine.js";
 import { canonicalHost } from "./identity.js";
@@ -19,6 +20,22 @@ interface PgClientCtor {
 }
 
 const VALID_TABLE = /^[a-z_][a-z0-9_]*$/;
+
+/**
+ * Query parameters that can change which server or which table a connection
+ * reaches. Anything else (`application_name`, `statement_timeout`, …) is session
+ * decoration and stays out of the identity.
+ */
+const ADDRESSING_PARAMS = new Set(["host", "hostaddr", "port", "dbname", "options", "search_path"]);
+
+/** The user `pg` connects as when neither the URL nor `PGUSER` names one. */
+function platformUser(): string {
+  try {
+    return os.userInfo().username;
+  } catch {
+    return "";
+  }
+}
 
 function quoteIdent(name: string): string {
   if (!VALID_TABLE.test(name)) {
@@ -57,32 +74,39 @@ class PgvectorAdapter implements VectorDB {
   constructor(private readonly args: PgArgs) {}
 
   /**
-   * Host, port and database — the server the rows live in. The user and
-   * password are stripped: a lockfile is meant to be committable, and the same
-   * database reached with another role is still the same destination.
+   * Who and where `pg` will actually connect to: the resolved user, host, port
+   * and database, plus the parameters that can redirect the connection or change
+   * which table an unqualified name reaches.
    *
-   * The database has to be the one `pg` will actually connect to, which for a
-   * URL without a path is `PGDATABASE`, and failing that the user name. Two
-   * roles otherwise reach different databases through one fingerprint.
+   * Every part is a default `pg` fills in, so it has to be resolved the way `pg`
+   * resolves it, or two different destinations share one fingerprint and the
+   * second is reported up to date without a write: the port falls back to
+   * `PGPORT`, the user to `PGUSER` and then the platform user, and the database
+   * to `PGDATABASE` and then the user name.
+   *
+   * The user is part of the destination because the table is unqualified and
+   * `search_path` starts at `"$user"`: two roles can own a same-named table in
+   * their own schema. The password never is.
    */
   targetIdentity(): string {
     try {
       const u = new URL(this.args.url);
-      const port = u.port || "5432";
+      const env = this.args.env ?? {};
+      const port = u.port || env.PGPORT || "5432";
+      const user = u.username ? decodeURIComponent(u.username) : (env.PGUSER ?? platformUser());
       const database =
-        decodeURIComponent(u.pathname).replace(/^\/+/, "") ||
-        this.args.env?.PGDATABASE ||
-        u.username;
-      // `pg` honours query parameters that redirect the connection
-      // (`?host=/var/run/postgresql`), so they are part of the destination: the
-      // same URL without them can reach another server. Only the password-like
-      // values are redacted.
+        decodeURIComponent(u.pathname).replace(/^\/+/, "") || env.PGDATABASE || user;
+      // Only parameters that move the connection or the namespace are part of
+      // the identity. `application_name` and the rest are session decoration: a
+      // changed one is the same destination, and treating it as a move would
+      // skip the deletion of rows the new plan no longer emits.
       const params = new URLSearchParams(u.search);
-      for (const key of ["password", "passfile", "sslpassword"]) {
-        if (params.has(key)) params.set(key, "***");
+      for (const key of [...params.keys()]) {
+        if (!ADDRESSING_PARAMS.has(key)) params.delete(key);
       }
       const query = params.toString();
-      return `postgres://${canonicalHost(u.hostname)}:${port}/${database}${query ? `?${query}` : ""}`;
+      const at = user ? `${encodeURIComponent(user)}@` : "";
+      return `postgres://${at}${canonicalHost(u.hostname)}:${port}/${database}${query ? `?${query}` : ""}`;
     } catch {
       // A `host=… dbname=…` DSN has no URL form: keep the addressing half and
       // drop anything that looks like a password.

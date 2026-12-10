@@ -801,6 +801,51 @@ describe("runSync", () => {
     expect(JSON.parse(await fsp.readFile(lockPath, "utf8")).target).toBe("ffffffffffffffff");
   });
 
+  it("forgets a swept row's checkpoint so a later run embeds it again", async () => {
+    await writeSource("a.md", "# A\n\nalpha body text.\n");
+    await writeSource("b.md", "# B\n\nbeta body text.\n");
+    const first = installFakes();
+    await runSync(syncInput(["a.md", "b.md"]));
+    const bIds = await lockIds("b.md");
+
+    // A checkpoint vouching for b.md's rows, as a run that died mid-batch leaves.
+    const jobPath = path.join(tmp, ".auto-embed", "jobs", `${"a".repeat(64)}.job.json`);
+    await fsp.mkdir(path.dirname(jobPath), { recursive: true });
+    await fsp.writeFile(
+      jobPath,
+      JSON.stringify({
+        version: 1,
+        jobKey: "a".repeat(64),
+        sourcePath: path.join(tmp, "b.md"),
+        sourceHash: "b".repeat(64),
+        planHash: "c".repeat(64),
+        embeddingProvider: "openai",
+        embeddingModel: MODEL,
+        dimensions: 1536,
+        collection: COLLECTION,
+        vectorDb: "chroma",
+        chunkerVersion: "7",
+        targetChunkIds: bIds,
+        removedChunkIds: [],
+        completedChunkIds: bIds,
+        timestamp: new Date().toISOString(),
+      }),
+    );
+
+    // b.md is out of the manifest, so its rows are orphans on this endpoint.
+    await fsp.rm(manifestPathFor(COLLECTION, "chroma", tmp), { force: true });
+    installFakes(1536, first.db.rows, first.db.sourcePaths);
+    await runSync(syncInput(["a.md"]));
+    const prune = installFakes(1536, first.db.rows, first.db.sourcePaths);
+    await runSync(syncInput(["a.md"], { pruneOrphans: true }));
+    expect(prune.db.deleteByIds).toHaveBeenCalled();
+
+    // The rows are gone, so the checkpoint must not still claim them: a retry of
+    // the job would skip them and publish a lockfile certifying missing rows.
+    const after = JSON.parse(await fsp.readFile(jobPath, "utf8"));
+    expect(after.completedChunkIds).toEqual([]);
+  });
+
   it("keeps a lockfile a successor publishes while the prune is deleting", async () => {
     await writeSource("a.md", "# A\n\nalpha body text.\n");
     await writeSource("b.md", "# B\n\nbeta body text.\n");

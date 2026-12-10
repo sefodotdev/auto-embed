@@ -53,6 +53,12 @@ async function leaseFiles(): Promise<string[]> {
   return names.filter((name) => name.includes(".run.lock.") && !name.endsWith(".floor"));
 }
 
+/** The numeric epoch of the single held lease, for comparing acquisitions. */
+function heldEpoch(files: string[]): number {
+  expect(files).toHaveLength(1);
+  return Number(files[0]!.split(".run.lock.")[1]);
+}
+
 /** A pid that is certainly not running: the pid namespace is far below this on Linux and macOS. */
 const DEAD_PID = 2 ** 22;
 
@@ -229,15 +235,37 @@ describe("acquireRunLock", () => {
     });
 
     const first = await acquireRunLock(source);
+    const firstEpoch = heldEpoch(await leaseFiles());
     await first.release();
     expect(await leaseFiles()).toEqual([]);
 
     const second = await acquireRunLock(source);
     // Empty directory, but the floor remembers: a paused predecessor can never
     // unlink this lease by number.
+    const secondEpoch = heldEpoch(await leaseFiles());
     await second.assertHeld();
     await second.release();
     expect(await leaseFiles()).toEqual([]);
+
+    expect(firstEpoch).toBeGreaterThan(5);
+    expect(secondEpoch).toBeGreaterThan(firstEpoch);
+  });
+
+  it("numbers the very first acquisitions apart in a fresh directory", async () => {
+    const source = path.join(tmp, "fresh.md");
+    // No .auto-embed directory exists yet: the floor has to be created before the
+    // claim creates the directory, or the second run reissues the first epoch.
+    const first = await acquireRunLock(source);
+    const firstEpoch = heldEpoch(await leaseFiles());
+    await first.release();
+    expect(await leaseFiles()).toEqual([]);
+
+    const second = await acquireRunLock(source);
+    const secondEpoch = heldEpoch(await leaseFiles());
+    await second.release();
+
+    expect(firstEpoch).toBe(1);
+    expect(secondEpoch).toBeGreaterThan(firstEpoch);
   });
 
   it("lets runs of different sources proceed in parallel", async () => {

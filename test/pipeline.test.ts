@@ -1482,7 +1482,13 @@ describe("runPipeline", () => {
     expect(await fsp.readdir(path.join(tmp, ".auto-embed", "jobs"))).toHaveLength(1);
     expect(await readLockfile(file)).toBeNull();
     // The lease is released on the way out, so the next run is not blocked.
-    expect((await fsp.readdir(path.join(tmp, ".auto-embed"))).filter((n) => n.includes(".run.lock"))).toEqual([]);
+    // The epoch floor beside the leases is bookkeeping meant to persist: it is
+    // what stops a later run from reissuing an epoch a paused one still holds.
+    expect(
+      (await fsp.readdir(path.join(tmp, ".auto-embed"))).filter(
+        (n) => n.includes(".run.lock") && !n.endsWith(".floor"),
+      ),
+    ).toEqual([]);
   });
 
   it("stops before opening a database when the signal is already aborted", async () => {
