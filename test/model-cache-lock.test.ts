@@ -1,7 +1,7 @@
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   acquireModelCacheLock,
   isModelCacheReady,
@@ -246,6 +246,33 @@ describe("model cache lock", () => {
 
     await fsp.rm(freshPath, { force: true });
     const lock = await pending;
+    await lock.release();
+  });
+
+  it("fails loudly instead of admitting a second writer when listing the leases breaks", async () => {
+    // A transient readdir or stat failure on a shared cache must never read as
+    // "no leases": that would let a waiter claim an epoch a live holder owns.
+    await writeLease(1, { pid: process.pid, host: os.hostname(), token: "holder" });
+
+    const failure = Object.assign(new Error("EIO: i/o error"), { code: "EIO" });
+    const realReaddir = fsp.readdir;
+    const spy = vi.spyOn(fsp, "readdir").mockRejectedValueOnce(failure);
+    try {
+      await expect(
+        acquireModelCacheLock(cacheDir, KEY, { pollMs: 1, waitMs: 5_000 }),
+      ).rejects.toThrow(/EIO/);
+    } finally {
+      spy.mockRestore();
+      expect(fsp.readdir).toBe(realReaddir);
+    }
+    // The holder's lease is untouched, so the queue is still ordered.
+    expect(await readLeases()).toEqual([expect.objectContaining({ epoch: 1, token: "holder" })]);
+  });
+
+  it("still takes the lock when the lease directory does not exist yet", async () => {
+    await fsp.rm(paths().lockDir, { recursive: true, force: true });
+    const lock = await acquireModelCacheLock(cacheDir, KEY, { pollMs: 5, waitMs: 5_000 });
+    expect((await readLeases())[0]).toMatchObject({ pid: process.pid });
     await lock.release();
   });
 });

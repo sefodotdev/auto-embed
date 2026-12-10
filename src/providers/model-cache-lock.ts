@@ -112,13 +112,19 @@ function leaseIsLive(lease: Lease, staleMs: number, now: number): boolean {
   return age < staleMs;
 }
 
+/** Only a missing file means "no lease"; any other errno is a real failure. */
+function isMissing(err: unknown): boolean {
+  return (err as NodeJS.ErrnoException)?.code === "ENOENT";
+}
+
 async function readLease(filePath: string, epoch: number): Promise<Lease | undefined> {
   let stat;
   let holder: LockHolder | undefined;
   try {
     stat = await fsp.stat(filePath);
-  } catch {
-    return undefined;
+  } catch (err) {
+    if (isMissing(err)) return undefined;
+    throw err;
   }
   try {
     const parsed = JSON.parse(await fsp.readFile(filePath, "utf8")) as LockHolder;
@@ -133,8 +139,12 @@ async function listLeases(dir: string, prefix: string): Promise<Lease[]> {
   let names: string[];
   try {
     names = await fsp.readdir(dir);
-  } catch {
-    return [];
+  } catch (err) {
+    // A missing directory means no lease has ever been taken. Any other error
+    // (EIO, ESTALE, EMFILE) must not read as "no leases": doing so makes a
+    // waiter claim an epoch a live holder already occupies.
+    if (isMissing(err)) return [];
+    throw err;
   }
   const leases: Lease[] = [];
   for (const name of names) {
@@ -185,7 +195,16 @@ async function pruneOlderLeases(
   staleMs: number,
 ): Promise<void> {
   const now = Date.now();
-  for (const lease of await listLeases(dir, prefix)) {
+  let leases: Lease[];
+  try {
+    leases = await listLeases(dir, prefix);
+  } catch (err) {
+    // Best-effort tidying after we already own our lease: failing here would
+    // throw away a lock we hold, so leave the dead leases for the next winner.
+    log.debug(`could not prune old model download leases: ${(err as Error).message}`);
+    return;
+  }
+  for (const lease of leases) {
     if (lease.epoch >= epoch) continue;
     if (leaseIsLive(lease, staleMs, now)) continue;
     await fsp.rm(lease.filePath, { force: true }).catch(() => {});
