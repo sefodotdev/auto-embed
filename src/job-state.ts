@@ -20,6 +20,8 @@ export const JobManifestSchema = z.object({
   dimensions: z.number().int().positive(),
   collection: z.string(),
   vectorDb: z.string(),
+  /** Chunker identity; a version bump must never resume another version's job. */
+  chunkerVersion: z.string(),
   targetChunkIds: z.array(ChunkIdSchema),
   removedChunkIds: z.array(ChunkIdSchema),
   completedChunkIds: z.array(ChunkIdSchema),
@@ -36,6 +38,7 @@ export interface JobSpec {
   dimensions: number;
   collection: string;
   vectorDb: string;
+  chunkerVersion: string;
   targetChunkIds: readonly string[];
   removedChunkIds: readonly string[];
 }
@@ -55,6 +58,7 @@ export function jobKeyFor(spec: JobSpec): string {
     dimensions: spec.dimensions,
     collection: spec.collection,
     vectorDb: spec.vectorDb,
+    chunkerVersion: spec.chunkerVersion,
   });
   return crypto.createHash("sha256").update(canonical).digest("hex");
 }
@@ -90,6 +94,7 @@ export async function loadOrCreateJob(
     dimensions: spec.dimensions,
     collection: spec.collection,
     vectorDb: spec.vectorDb,
+    chunkerVersion: spec.chunkerVersion,
     targetChunkIds: [...spec.targetChunkIds],
     removedChunkIds: [...spec.removedChunkIds],
     completedChunkIds: [],

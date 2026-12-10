@@ -32,6 +32,33 @@ interface ChromaClientLike {
   getCollection(args: { name: string; embeddingFunction?: unknown | null }): Promise<ChromaCollection>;
   createCollection(args: { name: string; embeddingFunction?: unknown | null; metadata?: Record<string, unknown> }): Promise<ChromaCollection>;
   getOrCreateCollection(args: { name: string; embeddingFunction?: unknown | null; metadata?: Record<string, unknown> }): Promise<ChromaCollection>;
+  /** Server-reported record limit per write, from the preflight checks. */
+  getMaxBatchSize?(): Promise<number>;
+}
+
+/**
+ * Chroma rejects a write whose record set exceeds the server's `max_batch_size`.
+ * A metadata refresh can be as long as a whole document — every retained chunk
+ * whose row number moved — so it has to be split. -1 means the server did not
+ * report a limit; this conservative fallback is below every server default we
+ * have seen (5000+).
+ */
+const CHROMA_FALLBACK_BATCH = 100;
+
+async function maxBatchSize(client: ChromaClientLike): Promise<number> {
+  if (typeof client.getMaxBatchSize !== "function") return CHROMA_FALLBACK_BATCH;
+  try {
+    const limit = await client.getMaxBatchSize();
+    return Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : CHROMA_FALLBACK_BATCH;
+  } catch {
+    return CHROMA_FALLBACK_BATCH;
+  }
+}
+
+function batches<T>(items: readonly T[], size: number): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
+  return out;
 }
 
 interface ChromaClientCtor {
@@ -225,10 +252,13 @@ class ChromaAdapter implements VectorDB {
     const client = await this.ensureClient();
     try {
       const coll = await client.getCollection({ name: collection, embeddingFunction: null });
-      await coll.update({
-        ids: rows.map((r) => r.id),
-        metadatas: rows.map((r) => sanitizeMeta(r.meta)),
-      });
+      const limit = await maxBatchSize(client);
+      for (const batch of batches(rows, limit)) {
+        await coll.update({
+          ids: batch.map((r) => r.id),
+          metadatas: batch.map((r) => sanitizeMeta(r.meta)),
+        });
+      }
     } catch (err) {
       const msg = (err as Error).message ?? "";
       if (isChromaNotFound(err)) return;

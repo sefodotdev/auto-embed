@@ -337,7 +337,7 @@ The plan is a small JSON document describing how to chunk one file: splitter typ
 ### Re-run semantics
 
 - File hash, plan, model and chunk set unchanged → skip, `up to date`, **zero API calls**.
-- File content changed → diff chunk IDs; embed only the new ones; delete the removed ones after the replacements land. A chunk whose text is unchanged but whose position metadata moved is refreshed in place where the adapter supports it, and re-embedded where it does not.
+- File content changed → diff chunk IDs; embed only the new ones; delete the removed ones after the replacements land. A chunk whose text is unchanged but whose position metadata moved is refreshed in place where the adapter supports it (in batches for Chroma, which caps each write), re-embedded where it does not, and re-embedded when a metadata key the plan used to emit is gone — a payload merge cannot delete a stale key.
 - Embedding model, provider or dimensions changed → refuse to write, so a populated collection never mixes vector spaces. Use `--force` to replace every chunk, or pick a fresh `--collection` (a dimension change needs a fresh collection either way). `--force` only covers the sources in the run: anything left out keeps its old vectors and its manifest entry still names the old model, so a model change means running over the whole collection or starting a new one.
 - `CHUNKER_VERSION` changed (this release ships `7`) → every ID changes. The first run after an upgrade re-embeds each file once and deletes the superseded rows; runs after that are incremental again. This is a one-time cost, not a permanent regression.
 
@@ -371,8 +371,8 @@ Measured on this tree, with the command that produced each number:
 
 | Metric | Measured | Command |
 |---|---|---|
-| Tests | 385 passing across 25 files | `npm test` |
-| npm archive | ≈198 KB packed, ≈833 KB unpacked | `node test/release-check.mjs` |
+| Tests | 391 passing across 26 files | `npm test` |
+| npm archive | ≈199 KB packed, ≈837 KB unpacked | `node test/release-check.mjs` |
 | Cold start | median 187 ms, range 130–418 ms, over 30 runs at load average 1–9; each run prints the max of its own three `--help` starts, against a 500 ms budget | `for i in $(seq 30); do node test/release-check.mjs; done` |
 
 Two caveats on those rows. The archive contains this README, so its byte count

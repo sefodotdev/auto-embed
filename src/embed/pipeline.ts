@@ -170,6 +170,7 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
         dimensions: dim,
         collection: plan.collection,
         vectorDb: input.resolved.db,
+        chunkerVersion: CHUNKER_VERSION,
         targetChunkIds: [],
         removedChunkIds: [],
       });
@@ -200,15 +201,28 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
   // stored payload would go stale. Those rows are refreshed in place when the
   // adapter supports it; otherwise they are re-embedded, since a stale payload is
   // worse than paying for an embedding of unchanged text.
-  const metaOnly =
+  const staleMeta =
     input.force || input.captureVectors
       ? []
       : chunks.filter((c) => keptIds.has(c.id) && !sameMeta(lockedMeta.get(c.id), c.meta));
+  // Some adapters (Qdrant setPayload, Pinecone update) merge payload keys, so a
+  // key the new plan no longer emits would survive on the stored row and the
+  // database would disagree with the lockfile. Only a full upsert replaces the
+  // payload wholesale, so a row that lost a key is re-embedded instead.
+  const droppedKeys = (c: PipelineChunk): boolean => {
+    const locked = lockedMeta.get(c.id);
+    return Boolean(locked) && Object.keys(locked!).some((key) => !(key in c.meta));
+  };
+  const retiredMeta = staleMeta.filter(droppedKeys);
+  const metaOnly = staleMeta.filter((c) => !retiredMeta.includes(c));
   const canRefreshMetadata = typeof db.updateMetadata === "function";
   const toEmbed = input.force || input.captureVectors
     ? chunks
     : chunks.filter(
-        (c) => !keptIds.has(c.id) || (!canRefreshMetadata && metaOnly.includes(c)),
+        (c) =>
+          !keptIds.has(c.id) ||
+          retiredMeta.includes(c) ||
+          (!canRefreshMetadata && metaOnly.includes(c)),
       );
   const embedIds = new Set(toEmbed.map((chunk) => chunk.id));
   const embeddedTokens = chunks.reduce(
@@ -225,6 +239,7 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
     dimensions: dim,
     collection: plan.collection,
     vectorDb: input.resolved.db,
+    chunkerVersion: CHUNKER_VERSION,
     targetChunkIds: toEmbed.map((chunk) => chunk.id),
     removedChunkIds: diff.removed,
   };

@@ -300,9 +300,15 @@ describe("runPipeline", () => {
     expect(embeddedTexts).toHaveLength(1);
     expect(embeddedTexts[0]).toContain("Inserted");
     expect(db.deleteByIds).not.toHaveBeenCalled();
-    // Row 1 is now row 2, so its stored row number is refreshed in place.
+    // Both retained rows moved down one, so both are refreshed in place with
+    // their new row numbers — and only those two rows.
     const refreshed = db.metadataUpdates.flatMap((u) => u.rows);
-    expect(refreshed.length).toBeGreaterThan(0);
+    expect(refreshed).toHaveLength(2);
+    const ada = refreshed.find((row) => (row.meta.columns as { name?: string }).name === "Ada");
+    const alan = refreshed.find((row) => (row.meta.columns as { name?: string }).name === "Alan");
+    expect(ada?.meta.row).toBe(2);
+    expect(alan?.meta.row).toBe(3);
+    expect(new Set(refreshed.map((row) => row.id)).size).toBe(2);
   });
 
   it("re-embeds nothing when sections are only reordered", async () => {
@@ -548,6 +554,38 @@ describe("runPipeline", () => {
       }
       expect(chunk.meta).toEqual(refreshed.find((row) => row.id === chunk.id)!.meta);
     }
+  });
+
+  it("re-embeds a retained chunk whose metadata lost a key", async () => {
+    const file = path.join(tmp, "doc.md");
+    await fsp.writeFile(file, "# Guide\n\nKubernetes schedules containers in a cluster.\n");
+    {
+      const { runPipeline } = await setupPipelineWithFakes();
+      await runPipeline({
+        file,
+        config: {},
+        env: {},
+        resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+        overrides: { metadata: { owner: "ada" } },
+      });
+    }
+
+    // The plan keeps the same text and chunker version, so the ID survives; the
+    // metadata loses `owner`, which merging adapters cannot delete on their own.
+    vi.resetModules();
+    const { runPipeline, provider, db } = await setupPipelineWithFakes();
+    const r = await runPipeline({
+      file,
+      config: {},
+      env: {},
+      resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+    });
+
+    expect(r.kind).toBe("embedded");
+    if (r.kind !== "embedded") throw new Error("type guard");
+    expect(r.keptCount).toBe(1);
+    expect(provider.embed).toHaveBeenCalled();
+    expect(db.metadataUpdates).toHaveLength(0);
   });
 
   it("re-embeds retained chunks when the adapter cannot refresh metadata", async () => {
