@@ -10,7 +10,10 @@ let tmp: string;
 let cwd: string;
 
 beforeEach(async () => {
-  tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "auto-embed-pipe-"));
+  // realpath so the directory has one spelling: macOS reaches os.tmpdir() through
+  // the /var symlink, and a lockfile written from process.cwd() must be found by
+  // a read that used the mkdtemp() string.
+  tmp = await fsp.realpath(await fsp.mkdtemp(path.join(os.tmpdir(), "auto-embed-pipe-")));
   cwd = process.cwd();
   process.chdir(tmp);
   vi.resetModules();
@@ -321,7 +324,8 @@ describe("runPipeline", () => {
     }
 
     // A move (or a fresh clone of the same layout) carries .auto-embed along.
-    await fsp.rename(first, second);
+    // Copy rather than rename: Windows cannot rename the process' cwd.
+    await fsp.cp(first, second, { recursive: true });
     process.chdir(second);
     vi.resetModules();
     const { runPipeline, provider, db } = await setupPipelineWithFakes();

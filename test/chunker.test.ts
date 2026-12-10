@@ -434,7 +434,7 @@ describe("content-addressed chunk identity", () => {
   it("does not depend on where the checkout lives", async () => {
     // A moved checkout keeps the source's relative path, so its IDs are unchanged.
     const text = doc(sections);
-    const root = await fsp.mkdtemp(path.join(os.tmpdir(), "auto-embed-move-"));
+    const root = await fsp.realpath(await fsp.mkdtemp(path.join(os.tmpdir(), "auto-embed-move-")));
     const cwd = process.cwd();
     try {
       const collect = async (checkout: string) => {

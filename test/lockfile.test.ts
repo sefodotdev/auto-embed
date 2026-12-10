@@ -18,7 +18,9 @@ import {
 let tmp: string;
 
 beforeEach(async () => {
-  tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "auto-embed-lock-"));
+  // realpath: macOS reaches os.tmpdir() through the /var symlink, so a lockfile
+  // keyed from process.cwd() must match one keyed from this string.
+  tmp = await fsp.realpath(await fsp.mkdtemp(path.join(os.tmpdir(), "auto-embed-lock-")));
 });
 
 afterEach(async () => {
@@ -86,7 +88,9 @@ describe("lockfile identity across checkouts", () => {
 
     await writeLockfile(fakeLock({ sourcePath: source }), tmp);
     const back = await readLockfile(source, tmp);
-    expect(back?.sourcePath).toBe("docs/guide.md");
+    // Stored with forward slashes so a lockfile committed on Windows is byte-
+    // identical to one written on POSIX.
+    expect(back?.sourcePath).toBe(["docs", "guide.md"].join("/"));
   });
 
   it("falls back to the absolute path for a source outside the base directory", () => {
