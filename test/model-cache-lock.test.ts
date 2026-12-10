@@ -373,6 +373,70 @@ describe("model cache lock", () => {
     expect(await leaseFiles()).toEqual([]);
   });
 
+  it("runs out of patience when post-claim verification keeps being refused", async () => {
+    // Every other listing is the post-claim one: the claim lands each round, so
+    // a shared budget would be reset by it every round and this would retry for
+    // ever instead of reporting the refusal.
+    const realReaddir = fsp.readdir;
+    let calls = 0;
+    const spy = vi.spyOn(fsp, "readdir").mockImplementation(async (...args: any[]) => {
+      if (String(args[0]) === paths().lockDir) {
+        calls += 1;
+        if (calls % 2 === 0) {
+          throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+        }
+      }
+      return (realReaddir as any)(...args);
+    });
+
+    try {
+      await expect(
+        acquireModelCacheLock(cacheDir, KEY, { pollMs: 1, waitMs: 5_000 }),
+      ).rejects.toMatchObject({ code: "EACCES" });
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(calls).toBeGreaterThan(1);
+    expect(await leaseFiles()).toEqual([]);
+  });
+
+  it("reports a refused override instead of starting beside the holder", async () => {
+    // The lease is given back before the override's verification runs, so a
+    // verification that gives up has to reach the caller: swallowed, it would
+    // start init beside the very holder it meant to replace.
+    const holderPath = await writeLease(1, { pid: process.pid, host: os.hostname(), token: "stuck" });
+    const realReaddir = fsp.readdir;
+    let refusals = 0;
+    const spy = vi.spyOn(fsp, "readdir").mockImplementation(async (...args: any[]) => {
+      if (String(args[0]) === paths().lockDir) {
+        const names = ((await (realReaddir as any)(...args)) as string[]).sort();
+        // Refuse only the listing that verifies an override, which is the one
+        // taken while our higher epoch is on disk.
+        if (names.includes(`${paths().leasePrefix}2`)) {
+          refusals += 1;
+          throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+        }
+        return names as any;
+      }
+      return (realReaddir as any)(...args);
+    });
+
+    try {
+      await expect(
+        acquireModelCacheLock(cacheDir, KEY, { pollMs: 1, waitMs: 20 }),
+      ).rejects.toMatchObject({ code: "EACCES" });
+    } finally {
+      spy.mockRestore();
+    }
+
+    // The stuck holder's lease is untouched and no epoch of ours was stranded.
+    expect(refusals).toBeGreaterThan(1);
+    expect(await leaseFiles()).toEqual([`${paths().leasePrefix}1`]);
+    expect((await readLeases())[0]).toMatchObject({ epoch: 1, token: "stuck" });
+    await fsp.rm(holderPath, { force: true });
+  });
+
   it("keeps a waiter from deleting a lease that replaced the one it saw", async () => {
     // The regression this guards: a waiter that judged lease 1 stale must not
     // remove the fresh lease 2 another winner installs in the meantime.

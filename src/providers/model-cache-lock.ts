@@ -374,7 +374,10 @@ export async function acquireModelCacheLock(
   let overrode = false;
   const myPath = () => leasePath(lockDir, prefix, myEpoch);
   let myEpoch = 0;
-  let unwritableReadings = 0;
+  /** Refusals that happened before this process held anything. */
+  let claimRefusals = 0;
+  /** Refusals that happened while verifying a lease it has just claimed. */
+  let verifyRefusals = 0;
 
   /**
    * What an errno from the bookkeeping means: wait and look again, give up on the
@@ -388,15 +391,21 @@ export async function acquireModelCacheLock(
    * finished deleting does: that is retried, and then reported — never turned
    * into a grant beside a holder that may still be live.
    */
-  const bookkeepingFailure = async (err: unknown): Promise<"retry" | "unusable"> => {
+  const bookkeepingFailure = async (
+    err: unknown,
+    phase: "claim" | "verify",
+  ): Promise<"retry" | "unusable"> => {
     const code = (err as NodeJS.ErrnoException).code ?? "";
     if (!UNWRITABLE_CACHE_CODES.has(code)) throw err;
     if (!(await cacheIsWritable(lockDir))) {
       log.debug(`model cache ${cacheDir} is not writable (${code}); continuing without the lock`);
       return "unusable";
     }
-    unwritableReadings += 1;
-    if (unwritableReadings < UNWRITABLE_RETRY_ATTEMPTS) {
+    // Each phase keeps its own budget. A claim that lands must not forgive a
+    // verification that keeps being refused: sharing one counter let a refused
+    // post-claim listing retry for ever, because the next claim cleared it.
+    const refusals = phase === "claim" ? (claimRefusals += 1) : (verifyRefusals += 1);
+    if (refusals < UNWRITABLE_RETRY_ATTEMPTS) {
       await sleep(pollMs);
       return "retry";
     }
@@ -408,7 +417,7 @@ export async function acquireModelCacheLock(
     try {
       leases = await listLeases(lockDir, prefix);
     } catch (err) {
-      if ((await bookkeepingFailure(err)) === "retry") continue;
+      if ((await bookkeepingFailure(err, "claim")) === "retry") continue;
       return NO_LOCK;
     }
 
@@ -426,9 +435,9 @@ export async function acquireModelCacheLock(
         }
         // A claim that lands clears the slate: only failures that keep the
         // bookkeeping unusable from one attempt to the next add up.
-        unwritableReadings = 0;
+        claimRefusals = 0;
       } catch (err) {
-        if ((await bookkeepingFailure(err)) === "retry") continue;
+        if ((await bookkeepingFailure(err, "claim")) === "retry") continue;
         return NO_LOCK;
       }
 
@@ -441,6 +450,7 @@ export async function acquireModelCacheLock(
       let others: Lease[];
       try {
         const listed = await listLeases(lockDir, prefix);
+        verifyRefusals = 0;
         // Our write can land in an unlinked inode: if we stalled past the
         // handshake window another process can prune our empty epoch and take
         // the same number, and the lease on disk at `epoch` is then its. Only
@@ -463,7 +473,7 @@ export async function acquireModelCacheLock(
         // The directory listing failed, but our own file may still be readable,
         // and it carries our pid: delete it only if the token proves it is ours.
         await removeOwnLease(lockDir, prefix, epoch, holder);
-        if ((await bookkeepingFailure(err)) === "retry") continue;
+        if ((await bookkeepingFailure(err, "verify")) === "retry") continue;
         return NO_LOCK;
       }
       if (others.length > 0) {
@@ -493,47 +503,52 @@ export async function acquireModelCacheLock(
           `(pid ${head.holder?.pid ?? "unknown"} on ${head.holder?.host ?? "unknown host"}); ` +
           "overriding it",
       );
+      // The claim and its verification have different failure rules, and the
+      // claim's handler must not swallow a verification that gave up: the lease
+      // is already back on disk by then, and starting init beside the holder we
+      // meant to replace is the double grant this lock exists to prevent.
+      let claimed = false;
       try {
-        if (await claimEpoch(lockDir, prefix, epoch, holder)) {
-          // Deciding to override and taking the number are two steps, and the
-          // holder can release in between: a fresh initializer then claims a
-          // lower number in the emptied directory, and we would enter behind a
-          // holder whose tenure was never judged. Keeping the epoch needs the
-          // lease we decided against to still be the only other live one.
-          let listed: Lease[];
-          try {
-            listed = await listLeases(lockDir, prefix);
-          } catch (err) {
-            await removeOwnLease(lockDir, prefix, epoch, holder);
-            if ((await bookkeepingFailure(err)) === "retry") continue;
-            return NO_LOCK;
-          }
-          // Our write can land in an unlinked inode here too, so only our token
-          // at `epoch` proves the file there is ours; one a rival owns stays.
-          if (listed.find((lease) => lease.epoch === epoch)?.holder?.token !== holder.token) {
-            await sleep(pollMs);
-            continue;
-          }
-          const newcomer = listed.some(
-            (lease) =>
-              lease.epoch !== epoch &&
-              leaseIsLive(lease, Date.now()) &&
-              lease.holder?.token !== head.holder?.token,
-          );
-          if (!newcomer) {
-            myEpoch = epoch;
-            overrode = true;
-            break;
-          }
+        claimed = await claimEpoch(lockDir, prefix, epoch, holder);
+      } catch (err) {
+        if ((await bookkeepingFailure(err, "claim")) === "retry") continue;
+        return NO_LOCK;
+      }
+      if (claimed) {
+        // Deciding to override and taking the number are two steps, and the
+        // holder can release in between: a fresh initializer then claims a
+        // lower number in the emptied directory, and we would enter behind a
+        // holder whose tenure was never judged. Keeping the epoch needs the
+        // lease we decided against to still be the only other live one.
+        let listed: Lease[];
+        try {
+          listed = await listLeases(lockDir, prefix);
+          verifyRefusals = 0;
+        } catch (err) {
           await removeOwnLease(lockDir, prefix, epoch, holder);
+          if ((await bookkeepingFailure(err, "verify")) === "retry") continue;
+          return NO_LOCK;
+        }
+        // Our write can land in an unlinked inode here too, so only our token
+        // at `epoch` proves the file there is ours; one a rival owns stays.
+        if (listed.find((lease) => lease.epoch === epoch)?.holder?.token !== holder.token) {
           await sleep(pollMs);
           continue;
         }
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException).code ?? "";
-        if (!UNWRITABLE_CACHE_CODES.has(code)) throw err;
-        log.debug(`model cache ${cacheDir} is not writable (${code}); continuing without the lock`);
-        return NO_LOCK;
+        const newcomer = listed.some(
+          (lease) =>
+            lease.epoch !== epoch &&
+            leaseIsLive(lease, Date.now()) &&
+            lease.holder?.token !== head.holder?.token,
+        );
+        if (!newcomer) {
+          myEpoch = epoch;
+          overrode = true;
+          break;
+        }
+        await removeOwnLease(lockDir, prefix, epoch, holder);
+        await sleep(pollMs);
+        continue;
       }
     }
 
