@@ -19,6 +19,7 @@ import {
   hashFile,
   Lockfile,
   lockfilePathFor,
+  readLegacyLockfile,
   readLockfile,
   writeLockfile,
 } from "../lockfile.js";
@@ -104,17 +105,31 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
   const dim = await provider.dimensions(plan.embeddingModel);
 
   const lock = await readLockfile(input.file);
-  if (lock && !input.force) {
-    const integrityIssue = lockfileIntegrityCheck(lock, input.resolved, plan, dim);
+  // A pre-upgrade install named its lockfile from the absolute path, so the
+  // current name is a miss. Reading the legacy file makes its chunk IDs the
+  // superseded set, so the upgrade deletes those vectors after the replacements
+  // land instead of orphaning them.
+  const legacyLock = lock ? null : await readLegacyLockfile(input.file);
+  const previous = lock ?? legacyLock;
+  const oldIds = previous?.chunks.map((c) => c.id) ?? [];
+  const newIds = chunks.map((c) => c.id);
+  const diff = diffChunks(oldIds, newIds);
+
+  if (previous && !input.force) {
+    const integrityIssue = lockfileIntegrityCheck(previous, input.resolved, plan, dim);
     if (integrityIssue) {
       throw new AutoEmbedError(integrityIssue.message, ExitCode.Integrity, integrityIssue.hint);
     }
+    // Membership, not position: identical bytes must yield the same chunk set in
+    // any order, and an unchanged file must cost zero API calls.
     if (
+      !legacyLock &&
       !input.captureVectors &&
-      lock.sourceHash === sourceHash &&
-      lock.planHash === planHash &&
-      lock.chunks.length === chunks.length &&
-      lock.chunks.every((c, i) => c.id === chunks[i]!.id)
+      previous.sourceHash === sourceHash &&
+      previous.planHash === planHash &&
+      previous.chunks.length === chunks.length &&
+      diff.added.length === 0 &&
+      diff.removed.length === 0
     ) {
       await removeJob({
         sourcePath: input.file,
@@ -145,13 +160,24 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
     local: input.local,
   });
 
-  const oldIds = lock?.chunks.map((c) => c.id) ?? [];
-  const newIds = chunks.map((c) => c.id);
-  const diff = diffChunks(oldIds, newIds);
-
+  // Membership, not position: a chunk is unchanged when its content-addressed
+  // ID is anywhere in the previous lock, so reordering sections re-embeds nothing.
+  const keptIds = new Set(diff.kept);
+  const lockedMeta = new Map((previous?.chunks ?? []).map((c) => [c.id, c.meta]));
+  // A retained chunk's text is identical but its position counters are not, so its
+  // stored payload would go stale. Those rows are refreshed in place when the
+  // adapter supports it; otherwise they are re-embedded, since a stale payload is
+  // worse than paying for an embedding of unchanged text.
+  const metaOnly =
+    input.force || input.captureVectors
+      ? []
+      : chunks.filter((c) => keptIds.has(c.id) && !sameMeta(lockedMeta.get(c.id), c.meta));
+  const canRefreshMetadata = typeof db.updateMetadata === "function";
   const toEmbed = input.force || input.captureVectors
     ? chunks
-    : chunks.filter((c, i) => !lock || !lock.chunks[i] || lock.chunks[i]!.id !== c.id);
+    : chunks.filter(
+        (c) => !keptIds.has(c.id) || (!canRefreshMetadata && metaOnly.includes(c)),
+      );
 
   const jobSpec: JobSpec = {
     sourcePath: input.file,
@@ -211,6 +237,12 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
     );
 
     await input.captureVectors?.(embedded);
+    if (metaOnly.length > 0 && canRefreshMetadata) {
+      await db.updateMetadata?.(
+        plan.collection,
+        metaOnly.map((c) => ({ id: c.id, meta: c.meta })),
+      );
+    }
     if (diff.removed.length > 0) await db.deleteByIds(plan.collection, diff.removed);
 
     const newLock: Lockfile = {
@@ -224,6 +256,8 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
       collection: plan.collection,
       vectorDb: db.name,
       planHash,
+      // Every chunk's stored payload now matches its current metadata, whether it
+      // was re-embedded or refreshed in place.
       chunks: chunks.map((c) => ({ id: c.id, meta: c.meta })),
       timestamp: new Date().toISOString(),
     };
@@ -267,6 +301,18 @@ async function* selectChunks(
   for await (const chunk of chunks) {
     if (selectedIds.has(chunk.id)) yield chunk;
   }
+}
+
+function sameMeta(
+  a: Record<string, unknown> | undefined,
+  b: Record<string, unknown>,
+): boolean {
+  if (!a) return false;
+  const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+  for (const key of keys) {
+    if (JSON.stringify(a[key]) !== JSON.stringify(b[key])) return false;
+  }
+  return true;
 }
 
 function pathLabel(sourcePath: string): string {

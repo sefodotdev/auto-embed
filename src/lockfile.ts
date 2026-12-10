@@ -28,36 +28,55 @@ export const LockfileSchema = z.object({
 });
 export type Lockfile = z.infer<typeof LockfileSchema>;
 
-/** Lockfile path: ./.auto-embed/<sha256(absPath)[:16]>.lock.json. */
+/**
+ * Identity a lockfile is keyed by: the source path relative to `baseDir`, so a
+ * checkout that moves keeps its idempotency state (and a fresh CI clone with the
+ * same layout reuses the committed lockfiles). A source outside `baseDir` has no
+ * stable relative form — `../` would encode the absolute prefix right back — so
+ * it deliberately falls back to the absolute path.
+ */
+export function lockfileSourceKey(sourcePath: string, baseDir: string = process.cwd()): string {
+  const base = path.resolve(baseDir);
+  const abs = path.resolve(base, sourcePath);
+  const rel = path.relative(base, abs);
+  if (!rel || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    return abs;
+  }
+  return rel.split(path.sep).join("/");
+}
+
+/** Lockfile path: <baseDir>/.auto-embed/<sha256(sourceKey)[:16]>.lock.json. */
 export function lockfilePathFor(sourcePath: string, baseDir: string = process.cwd()): string {
-  const abs = path.resolve(sourcePath);
+  const key = lockfileSourceKey(sourcePath, baseDir);
+  const id = crypto.createHash("sha256").update(key).digest("hex").slice(0, 16);
+  return path.join(baseDir, LOCKFILE_DIR, `${id}.lock.json`);
+}
+
+/**
+ * Pre-1.3 lockfiles were named from the absolute path. Their vectors are keyed
+ * by bare chunk IDs and their chunk IDs come from the old hash, so an upgrade
+ * must read them once to learn which rows to delete after the replacements land.
+ */
+export function legacyLockfilePathFor(
+  sourcePath: string,
+  baseDir: string = process.cwd(),
+): string {
+  const abs = path.resolve(path.resolve(baseDir), sourcePath);
   const id = crypto.createHash("sha256").update(abs).digest("hex").slice(0, 16);
   return path.join(baseDir, LOCKFILE_DIR, `${id}.lock.json`);
 }
 
-export async function hashFile(sourcePath: string): Promise<string> {
-  const hash = crypto.createHash("sha256");
+async function parseLockfileAt(lockPath: string): Promise<Lockfile | null> {
+  let raw: string;
   try {
-    for await (const chunk of fs.createReadStream(sourcePath)) hash.update(chunk as Buffer);
-    return hash.digest("hex");
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-      throw new AutoEmbedError(`File not found: ${sourcePath}`, ExitCode.UserConfig);
-    }
-    throw new AutoEmbedError(
-      `Failed to hash ${sourcePath}: ${(err as Error).message}`,
-      ExitCode.Integrity,
-    );
-  }
-}
-
-export async function readLockfile(sourcePath: string, baseDir?: string): Promise<Lockfile | null> {
-  const lockPath = lockfilePathFor(sourcePath, baseDir);
-  try {
-    const raw = await fsp.readFile(lockPath, "utf8");
-    return LockfileSchema.parse(JSON.parse(raw));
+    raw = await fsp.readFile(lockPath, "utf8");
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw err;
+  }
+  try {
+    return LockfileSchema.parse(JSON.parse(raw));
+  } catch (err) {
     if (err instanceof z.ZodError) {
       const first = err.issues[0];
       const where = first?.path.length ? ` (at ${first.path.join(".")})` : "";
@@ -78,12 +97,48 @@ export async function readLockfile(sourcePath: string, baseDir?: string): Promis
   }
 }
 
+/**
+ * One-shot upgrade path: the pre-1.3 absolute-path lockfile name. Its chunk IDs
+ * come from the old hash, so the pipeline reads it only to learn which stale
+ * vectors to delete once the replacement upserts have landed.
+ */
+export async function readLegacyLockfile(
+  sourcePath: string,
+  baseDir?: string,
+): Promise<Lockfile | null> {
+  return parseLockfileAt(legacyLockfilePathFor(sourcePath, baseDir));
+}
+
+export async function hashFile(sourcePath: string): Promise<string> {
+  const hash = crypto.createHash("sha256");
+  try {
+    for await (const chunk of fs.createReadStream(sourcePath)) hash.update(chunk as Buffer);
+    return hash.digest("hex");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      throw new AutoEmbedError(`File not found: ${sourcePath}`, ExitCode.UserConfig);
+    }
+    throw new AutoEmbedError(
+      `Failed to hash ${sourcePath}: ${(err as Error).message}`,
+      ExitCode.Integrity,
+    );
+  }
+}
+
+export async function readLockfile(sourcePath: string, baseDir?: string): Promise<Lockfile | null> {
+  return parseLockfileAt(lockfilePathFor(sourcePath, baseDir));
+}
+
 export async function writeLockfile(lock: Lockfile, baseDir?: string): Promise<string> {
-  const lockPath = lockfilePathFor(lock.sourcePath, baseDir);
+  const base = path.resolve(baseDir ?? process.cwd());
+  const stored: Lockfile = { ...lock, sourcePath: lockfileSourceKey(lock.sourcePath, base) };
+  const lockPath = lockfilePathFor(stored.sourcePath, base);
   await fsp.mkdir(path.dirname(lockPath), { recursive: true });
   const tmp = `${lockPath}.${process.pid}.tmp`;
-  await fsp.writeFile(tmp, JSON.stringify(lock, null, 2) + "\n");
+  await fsp.writeFile(tmp, JSON.stringify(stored, null, 2) + "\n");
   await fsp.rename(tmp, lockPath);
+  const legacyPath = legacyLockfilePathFor(stored.sourcePath, base);
+  if (legacyPath !== lockPath) await fsp.rm(legacyPath, { force: true });
   return lockPath;
 }
 

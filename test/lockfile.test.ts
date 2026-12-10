@@ -7,7 +7,10 @@ import {
   hashFile,
   Lockfile,
   lockfileExists,
+  legacyLockfilePathFor,
   lockfilePathFor,
+  lockfileSourceKey,
+  readLegacyLockfile,
   readLockfile,
   writeLockfile,
 } from "../src/lockfile.js";
@@ -15,7 +18,9 @@ import {
 let tmp: string;
 
 beforeEach(async () => {
-  tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "auto-embed-lock-"));
+  // realpath: macOS reaches os.tmpdir() through the /var symlink, so a lockfile
+  // keyed from process.cwd() must match one keyed from this string.
+  tmp = await fsp.realpath(await fsp.mkdtemp(path.join(os.tmpdir(), "auto-embed-lock-")));
 });
 
 afterEach(async () => {
@@ -61,6 +66,62 @@ describe("lockfilePathFor", () => {
   });
 });
 
+describe("lockfile identity across checkouts", () => {
+  it("keys the same file the same way in a different checkout directory", async () => {
+    const a = path.join(tmp, "checkout-a");
+    const b = path.join(tmp, "checkout-b");
+    await fsp.mkdir(a, { recursive: true });
+    await fsp.mkdir(b, { recursive: true });
+    await fsp.writeFile(path.join(a, "guide.md"), "# guide");
+    await fsp.writeFile(path.join(b, "guide.md"), "# guide");
+
+    expect(path.basename(lockfilePathFor(path.join(a, "guide.md"), a))).toBe(
+      path.basename(lockfilePathFor(path.join(b, "guide.md"), b)),
+    );
+  });
+
+  it("persists the source path relative to the base directory", async () => {
+    const dir = path.join(tmp, "docs");
+    await fsp.mkdir(dir, { recursive: true });
+    const source = path.join(dir, "guide.md");
+    await fsp.writeFile(source, "# guide");
+
+    await writeLockfile(fakeLock({ sourcePath: source }), tmp);
+    const back = await readLockfile(source, tmp);
+    // Stored with forward slashes so a lockfile committed on Windows is byte-
+    // identical to one written on POSIX.
+    expect(back?.sourcePath).toBe(["docs", "guide.md"].join("/"));
+  });
+
+  it("falls back to the absolute path for a source outside the base directory", () => {
+    const outside = path.join(os.tmpdir(), "elsewhere", "guide.md");
+    expect(lockfileSourceKey(outside, tmp)).toBe(outside);
+  });
+});
+
+describe("legacy lockfile filename", () => {
+  it("still resolves the pre-relative-key absolute-path name", () => {
+    const source = path.join(tmp, "guide.md");
+    const legacy = legacyLockfilePathFor(source, tmp);
+    expect(legacy).not.toBe(lockfilePathFor(source, tmp));
+    expect(path.dirname(legacy)).toBe(path.join(tmp, ".auto-embed"));
+    expect(path.basename(legacy)).toMatch(/^[0-9a-f]{16}\.lock\.json$/);
+  });
+
+  it("is readable through readLegacyLockfile", async () => {
+    const source = path.join(tmp, "guide.md");
+    await fsp.writeFile(source, "# guide");
+    const legacyPath = legacyLockfilePathFor(source, tmp);
+    await fsp.mkdir(path.dirname(legacyPath), { recursive: true });
+    await fsp.writeFile(legacyPath, JSON.stringify(fakeLock({ sourcePath: source })));
+
+    expect(await readLegacyLockfile(source, tmp)).toMatchObject({ sourcePath: source });
+    // Reading the current (relative-keyed) name stays a miss, so the pipeline
+    // knows it must fall back.
+    expect(await readLockfile(source, tmp)).toBeNull();
+  });
+});
+
 describe("hashFile", () => {
   it("is the same for two reads of the same file", async () => {
     const file = path.join(tmp, "x.txt");
@@ -100,7 +161,8 @@ describe("read/write lockfile", () => {
     const written = await writeLockfile(lock, tmp);
     expect(lockfileExists(lock.sourcePath, tmp)).toBe(true);
     const back = await readLockfile(lock.sourcePath, tmp);
-    expect(back).toEqual(lock);
+    // The persisted sourcePath is relative to the lockfile's base directory.
+    expect(back).toEqual({ ...lock, sourcePath: path.relative(tmp, lock.sourcePath) });
     expect(written).toBe(lockfilePathFor(lock.sourcePath, tmp));
   });
 

@@ -30,6 +30,10 @@ interface QdrantClientLike {
     name: string,
     body: { wait?: boolean; points: Array<string | number> },
   ): Promise<unknown>;
+  setPayload(
+    name: string,
+    body: { wait?: boolean; payload: Record<string, unknown>; points: Array<string | number> },
+  ): Promise<unknown>;
 }
 
 interface QdrantCtor {
@@ -146,6 +150,30 @@ class QdrantAdapter implements VectorDB {
           ExitCode.VectorDb,
         );
       }
+    }
+  }
+
+  async updateMetadata(
+    collection: string,
+    rows: ReadonlyArray<{ id: string; meta: Record<string, unknown> }>,
+  ): Promise<void> {
+    if (rows.length === 0) return;
+    const c = await this.client();
+    // One setPayload per row: each carries a different payload object.
+    try {
+      for (const row of rows) {
+        // setPayload merges keys, so the stored _text survives untouched.
+        await c.setPayload(collection, {
+          wait: true,
+          payload: { ...row.meta },
+          points: [toQdrantId(row.id)],
+        });
+      }
+    } catch (err) {
+      throw new AutoEmbedError(
+        `qdrant: metadata update failed: ${(err as Error).message}`,
+        ExitCode.VectorDb,
+      );
     }
   }
 

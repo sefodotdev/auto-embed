@@ -11,6 +11,8 @@ interface PineconeArgs {
 
 interface PineconeIndexLike {
   upsert(records: Array<{ id: string; values: number[]; metadata?: Record<string, unknown> }>): Promise<void>;
+  /** Metadata-only record update; omitted values leave the vector alone. */
+  update?(record: { id: string; metadata: Record<string, unknown> }): Promise<void>;
   deleteMany(arg: { ids: string[] } | string[]): Promise<void>;
 }
 
@@ -151,6 +153,30 @@ class PineconeAdapter implements VectorDB {
           ExitCode.VectorDb,
         );
       }
+    }
+  }
+
+  async updateMetadata(
+    collection: string,
+    rows: ReadonlyArray<{ id: string; meta: Record<string, unknown> }>,
+  ): Promise<void> {
+    const idx = (await this.client()).index(collection);
+    // Older SDK builds have no metadata-only update; the pipeline re-embeds then.
+    if (typeof idx.update !== "function") {
+      throw new AutoEmbedError(
+        "pinecone: this SDK build cannot update metadata without re-embedding",
+        ExitCode.VectorDb,
+      );
+    }
+    try {
+      for (const row of rows) {
+        await idx.update({ id: row.id, metadata: sanitizeMeta(row.meta) });
+      }
+    } catch (err) {
+      throw new AutoEmbedError(
+        `pinecone: metadata update failed: ${(err as Error).message}`,
+        ExitCode.VectorDb,
+      );
     }
   }
 
