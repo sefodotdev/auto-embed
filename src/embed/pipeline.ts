@@ -156,6 +156,11 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
     if (
       !legacyLock &&
       !input.captureVectors &&
+      // The plan names the collection but not the vector DB, so matching hashes
+      // alone would call a run pointed at another DB up to date and write
+      // nothing there. The lock's recorded DB is the target identity this run
+      // has to match — `sameTarget` below compares the same thing.
+      previous.vectorDb === input.resolved.db &&
       previous.sourceHash === sourceHash &&
       previous.planHash === planHash &&
       previous.chunks.length === chunks.length &&
@@ -207,6 +212,13 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
     Boolean(previous) &&
     previous!.collection === plan.collection &&
     previous!.vectorDb === db.name;
+  // The summary line names the collection, which a DB change leaves alone, so a
+  // retarget between vector DBs would otherwise look like an ordinary re-embed.
+  if (previous && previous.vectorDb !== db.name) {
+    log.info(
+      pc.dim(`retargeting ${pathLabel(input.file)} from ${previous.vectorDb} to ${db.name}…`),
+    );
+  }
   // A lock written for another target says nothing about this one: none of its
   // chunk rows exist in the collection this run writes, so every chunk is new
   // here and a "kept" chunk must be embedded rather than refreshed in place.

@@ -74,10 +74,12 @@ function installFakes(
   store?: Map<string, string>,
   sourcePaths = new Map<string, string>(),
   nativeRows: Array<{ id: string; nativeId: string | number; sourcePath?: string }> = [],
+  // The adapter's own name, which is what a lockfile records as its target.
+  dbName = "chroma",
 ): { db: FakeDb; provider: { embed: ReturnType<typeof vi.fn> } } {
   const rows = store ?? new Map<string, string>();
   const db: FakeDb = {
-    name: "chroma",
+    name: dbName,
     rows,
     sourcePaths,
     ensureCollection: vi.fn().mockResolvedValue(undefined),
@@ -365,6 +367,48 @@ describe("runSync", () => {
     expect(new Set(deleted)).toEqual(new Set([...v1Ids, ...v2Ids]));
     expect(report.sources[0]!.vectorsDeleted).toBe(v1Ids.length);
     expect(report.vectorsDeleted).toBe(v1Ids.length);
+  });
+
+  it("re-embeds into another vector DB that keeps the collection name", async () => {
+    await writeSource("a.md", "# A\n\nalpha body text.\n");
+    const first = installFakes();
+    await runSync(syncInput(["a.md"]));
+    expect(first.db.rows.size).toBe(1);
+    const ids = await lockIds("a.md");
+
+    // Same source and collection name, other DB: the lock describes rows that
+    // exist only in chroma, so this run must write rather than report the
+    // source unchanged.
+    const { db, provider } = installFakes(1536, undefined, undefined, [], "pgvector");
+    const report = await runSync({
+      ...syncInput(["a.md"]),
+      resolved: { provider: "openai", model: MODEL, apiKey: "k", db: "pgvector" },
+    });
+
+    expect(provider.embed).toHaveBeenCalled();
+    expect(db.upsert).toHaveBeenCalled();
+    expect(db.rows.size).toBe(ids.length);
+    expect(report.sources).toEqual([
+      expect.objectContaining({ sourcePath: "a.md", status: "added", embeddedCount: ids.length }),
+    ]);
+    expect((await readLockfile(path.join(tmp, "a.md"), tmp))?.vectorDb).toBe("pgvector");
+  });
+
+  it("previews that same retarget rather than calling the source unchanged", async () => {
+    await writeSource("a.md", "# A\n\nalpha body text.\n");
+    await runSync(syncInput(["a.md"]));
+    const ids = await lockIds("a.md");
+
+    const { provider } = installFakes(1536, undefined, undefined, [], "pgvector");
+    const report = await runSync({
+      ...syncInput(["a.md"], { dryRun: true }),
+      resolved: { provider: "openai", model: MODEL, apiKey: "k", db: "pgvector" },
+    });
+
+    expect(provider.embed).not.toHaveBeenCalled();
+    expect(report.sources).toEqual([
+      expect.objectContaining({ sourcePath: "a.md", status: "added", embeddedCount: ids.length }),
+    ]);
   });
 
   it("counts stale vectors in a forced dry run", async () => {
