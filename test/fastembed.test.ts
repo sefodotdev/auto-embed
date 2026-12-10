@@ -124,13 +124,13 @@ describe("fastembed local provider", () => {
 describe("local model cache directory", () => {
   it("defaults to a user-level XDG cache instead of the working directory", () => {
     expect(resolveModelCacheDir({ XDG_CACHE_HOME: "/var/cache/user" })).toBe(
-      path.join("/var/cache/user", "auto-embed"),
+      path.join(path.resolve("/var/cache/user"), "auto-embed"),
     );
   });
 
   it("honours HF_HOME for people who already manage Hugging Face models", () => {
     expect(resolveModelCacheDir({ HF_HOME: "/models/huggingface" })).toBe(
-      path.join("/models/huggingface", "auto-embed"),
+      path.join(path.resolve("/models/huggingface"), "auto-embed"),
     );
   });
 
