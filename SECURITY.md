@@ -2,12 +2,53 @@
 
 ## Supported versions
 
-`auto-embed` is on the `1.x` line. Only the latest minor release receives security fixes.
+`auto-embed` is moving to the `2.x` line. On the `2.x` line support attaches to one
+release at a time: the release that carries the `latest` dist-tag.
 
-| Version | Supported |
+| Version line | Supported |
 |---|---|
-| 1.2.x   | Yes |
-| < 1.2   | No  |
+| the `2.x` release carrying `latest` | Yes |
+| `1.2.x` | Yes, until a `2.x` release carries the `latest` dist-tag |
+| `< 1.2` | No |
+
+The trigger for both transitions is a registry event, not whatever an install
+happens to pick: **a `2.x` release carrying the `latest` dist-tag**. Before that
+event `1.2.x` stays supported; from the moment a `2.x` release holds `latest`,
+`1.2.x` is end-of-life and that release is the supported one, which means an earlier
+`2.x` release stops receiving fixes as soon as a later one takes `latest`.
+
+One rule covers every artifact, however it was installed. A `2.x` release is
+supported only while it is the one carrying `latest`. A `2.x` published under a
+pre-release or staging tag, or pinned by exact version before promotion, is **not**
+covered: it gets no fixes of its own, and installing it early is not a support
+promise. If you need a fix before the `2.x` promotion, the supported line is still
+`1.2.x`.
+
+Read from the registry if you are unsure which line you are on:
+
+```bash
+npm view @seifkhaled/auto-embed dist-tags  # what `latest` points at
+auto-embed --version                      # what you have installed on PATH
+npx @seifkhaled/auto-embed --version      # what npx would run
+```
+
+An install that is engine-constrained can resolve to an older version than
+`latest` (this package needs Node 22 or newer from 2.0.0 on), so check the running
+command rather than assuming a bare `npm i` gave you the newest release — and use
+the `npx` form if that is how you invoke the CLI, since an older global copy on
+your `PATH` would otherwise report its own version.
+
+Until that promotion the supported line is `1.2.x`, and that is the only line
+receiving fixes. A report against `1.2.5` — the version npm currently serves — is
+fixed on a `release/1.2` branch cut from the `v1.2.5` tag and published as `1.2.6`;
+`main` is not the source of that patch, and `1.2.6` is not cut from `main`. No
+such branch exists today because no `1.2.x` report is open; it is created from the
+tag when one arrives.
+
+Building from `main` is supported on Node 22 or newer, and a fix that lands there
+ships in the next published `2.x` release. A build from `main` is not itself a
+released artifact, so it gets no separate backport and no version of its own to
+patch.
 
 ## Reporting a vulnerability
 

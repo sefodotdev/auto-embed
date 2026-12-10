@@ -21,7 +21,7 @@ Sibling of [`auto-seed`](https://www.npmjs.com/package/auto-seed) — same opini
 - **Sync with prune.** `auto-embed sync` reconciles one collection against a durable manifest: added, updated, unchanged and missing sources, an optional `--prune` that deletes a retired source's vectors, and a `--dry-run` that predicts all of it. It never auto-reconciles a rename; it reports one. See [Syncing a collection](#syncing-a-collection) and [`docs/sync.md`](./docs/sync.md).
 - **Content-addressed chunk IDs.** A chunk's ID depends on its source, its structural position and its text — not on a global chunk index or the absolute path. Moves are free, insertions are cheap, and a chunker-version bump (`7`) makes the first run after an upgrade re-embed each file once.
 - **Per-vector-DB collection naming.** Chroma, pgvector, Pinecone and Qdrant each accept a different set of names. Derived names are normalised per target; an explicit name is validated before the first embedding call. See [Collection names](#collection-names).
-- **CI that runs.** Four legs (Ubuntu Node 20 and 22, macOS 22, Windows 22) on `npm ci` against a committed `package-lock.json`, with no commit-message gate.
+- **CI that runs.** Four legs (Ubuntu Node 22 and 24, macOS 22, Windows 22) on `npm ci` against a committed `package-lock.json`, with no commit-message gate.
 
 Also in the v1.2 line:
 
@@ -47,7 +47,7 @@ npm i -g @seifkhaled/auto-embed
 auto-embed embed ./README.md --local
 ```
 
-The latest published version is `1.2.5`. It predates `sync`, the content-addressed chunk IDs and the collection-name validation described here; those ship in the next release. To run them today, build the current `main`:
+This README documents `2.0.0`. `sync`, the content-addressed chunk IDs, the per-database collection names and the dependency floor described here first appear in that release; `1.2.5` — the last version published before it — predates all of them. To check what npm currently serves, run `npm view @seifkhaled/auto-embed version`. If it is not `2.0.0` yet, build the release from `main` instead:
 
 ```bash
 git clone https://github.com/sefodotdev/auto-embed.git
@@ -81,7 +81,6 @@ npx @seifkhaled/auto-embed embed "./docs/**/*.md" --collection handbook
 npx @seifkhaled/auto-embed embed ./docs --collection handbook
 
 # Keep one collection matching a folder
-# (sync ships in the next release — see Install to build it from main)
 auto-embed sync ./docs --collection handbook
 ```
 
@@ -368,21 +367,21 @@ The command atomically writes `.auto-embed/eval/evaluation.json` and a self-cont
 
 `bun run quality` runs strict typechecking, the complete test suite, the production build, a circular-dependency scan, built-CLI smoke tests, the offline retrieval gate, and npm archive/cold-start validation. The opt-in `bun run perf:large` adds the generated 128 MB TXT/JSONL memory and determinism gate.
 
-CI runs on GitHub Actions in four legs: Node 20 and Node 22 on Ubuntu, Node 22 on macOS and Node 22 on Windows. Each leg installs with `npm ci` from the committed `package-lock.json`, then typechecks, runs the suite, builds, checks for circular dependencies, runs the built-CLI smoke test, the offline retrieval gate, and the package/cold-start gate. Every push to `main` and every pull request runs it; there is no commit-message or tag condition.
+CI runs on GitHub Actions in four legs: Node 22 and Node 24 on Ubuntu, Node 22 on macOS and Node 22 on Windows. Each leg installs with `npm ci` from the committed `package-lock.json`, then typechecks, runs the suite, builds, checks for circular dependencies, runs the built-CLI smoke test, the offline retrieval gate, and the package/cold-start gate. Every push to `main` and every pull request runs it; there is no commit-message or tag condition.
 
 Measured on this tree, with the command that produced each number:
 
 | Metric | Measured | Command |
 |---|---|---|
-| Tests | 396 passing across 26 files | `npm test` |
-| npm archive | ≈202 KB packed, ≈845 KB unpacked | `node test/release-check.mjs` |
-| Cold start | median 187 ms, range 130–418 ms, over 30 runs at load average 1–9; each run prints the max of its own three `--help` starts, against a 500 ms budget | `for i in $(seq 30); do node test/release-check.mjs; done` |
+| Tests | 468 passing across 27 files | `npm test` |
+| npm archive | ≈226 KB packed, ≈941 KB unpacked | `node test/release-check.mjs` |
+| Cold start | median 116 ms, range 112–161 ms, over 30 runs at load average 1–2; each run prints the max of its own three `--help` starts, against a 500 ms budget | `for i in $(seq 30); do node test/release-check.mjs; done` |
 
 Two caveats on those rows. The archive contains this README, so its byte count
 moves by a few hundred bytes with every edit here (`release-check` prints it to
 the byte); the rounded figures are the stable ones. Cold start is dominated by
 process start and machine load rather than by the package: beyond the 30 runs above,
-other runs of the same gate have been as low as 117 ms on an idle machine and as
+other runs of the same gate have been as low as 112 ms on an idle machine and as
 high as 490 ms under heavy load. The gate prints one max-of-three per invocation;
 the row's median and range come from running it 30 times, which is why they are
 reported as a spread. The 500 ms assertion in the gate is the claim worth trusting,

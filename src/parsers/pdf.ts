@@ -17,9 +17,9 @@ export async function parsePdf(sourcePath: string): Promise<ParsedDocument> {
     );
   }
 
-  // unpdf is pinned to 1.8.x: 1.9.0+ bundles a PDF.js build that uses ES
-  // Iterator helpers, which only exist from Node 22 on, while this package
-  // still supports Node 20.
+  // unpdf is pinned to 1.8.x. 1.9.0+ bundles a PDF.js build that uses ES
+  // Iterator helpers; the pin predates the Node 22 floor and is kept unchanged
+  // for this release so the engine bump does not also change PDF text output.
   let extractText: typeof import("unpdf").extractText;
   try {
     ({ extractText } = await import("unpdf"));

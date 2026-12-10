@@ -4,8 +4,8 @@
 rows stay in the collection forever. `sync` records every source in a manifest and
 reconciles the collection against it.
 
-`sync` is not in the published `1.2.5` package yet, so build the CLI from the
-repository first:
+`sync` ships from `2.0.0` on. The flow below runs the build from this checkout,
+which is the same code npm serves once that release is published:
 
 ```bash
 git clone https://github.com/sefodotdev/auto-embed.git
