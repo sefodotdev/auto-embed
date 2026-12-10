@@ -103,7 +103,7 @@ Keep the subject line under ~72 chars. Use the body for the *why* if it isn't ob
 1. Write the release's entries in `CHANGELOG.md` under the new version heading, grouped as Added / Changed / Fixed / Breaking.
 2. Bump `package.json#version` and the `VERSION` constant in `src/index.ts`. Keep them in sync.
 3. `bun run typecheck && bun run test && bun run build`
-4. Rehearse the artifact: `npm pack`, install the tarball into an empty project, and run `auto-embed --version` plus a real `embed --local`.
+4. Rehearse the artifact: `npm pack`, install the tarball into an empty project, then run both checks through that install's binary — `./node_modules/.bin/auto-embed --version` and `./node_modules/.bin/auto-embed embed sample.md --local` on a sample file. A local install does not put `auto-embed` on `PATH`, so a bare command silently uses a global copy instead of the artifact under test.
 5. Tag: `git tag v<version> && git push --tags`
 6. `npm publish` — `prepublishOnly` re-runs the three checks above.
 

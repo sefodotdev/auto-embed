@@ -28,13 +28,16 @@ one re-embed (see Breaking).
   collection or vector DB (a source synced to A and then to B previews as
   `updated` under A, matching the real run) and predicts the integrity refusal
   (exit `5`) the real run would hit instead of reporting the source as merely
-  `updated`. Two previews remain approximate, both narrow. When the preview treats
+  `updated`. Three previews remain approximate, all narrow. When the preview treats
   a source as retargeted it skips the integrity check while the real run still
   applies it, so a source whose lockfile also names another collection (including
-  a `1.2.x` legacy lock) can preview as an add where the real run exits `5`. And a
+  a `1.2.x` legacy lock) can preview as an add where the real run exits `5`. A
   deletion count derived from a manifest entry that disagrees with the source's
-  lockfile can under-report the rows the real run removes. A first `--prune` run
-  without a manifest refuses instead of guessing, a run with no collection name
+  lockfile can under-report the rows the real run removes. And the preview compares
+  content, plan and chunk IDs but not the stored payload, so a chunk whose metadata
+  alone changed previews as unchanged while the real run rewrites it. A first
+  `--prune` run without a manifest refuses instead of guessing, a run with no
+  collection name
   refuses, and an existing empty directory is a legal sync source so the last
   deleted document can still be pruned. See [`docs/sync.md`](./docs/sync.md).
 - **`--prune-orphans`.** Deleting a manifest leaves its vectors behind, unnamed by
@@ -112,10 +115,11 @@ one re-embed (see Breaking).
   (or `~/.cache/auto-embed`), or `$HF_HOME/auto-embed` when you already manage
   Hugging Face models through `HF_HOME`, with `AUTO_EMBED_CACHE_DIR` overriding
   both. Previously each working directory downloaded its own copy, so a second cwd
-  paid ~65 MB again. Two first-use runs that start at the same moment now serialise
-  on a lock inside the cache — the loser of that race used to die on a bare `ENOENT`
-  from fastembed's `.part` rename — and a cache that is already complete takes no
-  lock and makes no network request. Six local models are now registered rather than
+  paid ~65 MB again. Two first-use runs on one machine that start at the same moment
+  now serialise on a lock inside the cache — the loser of that race used to die on a
+  bare `ENOENT` from fastembed's `.part` rename — and a cache that is already
+  complete takes no lock and makes no network request. The lock does not coordinate
+  two machines sharing one cache. Six local models are now registered rather than
   one: `BAAI/bge-small-en-v1.5`, `BAAI/bge-base-en-v1.5`, `BAAI/bge-small-en`,
   `BAAI/bge-base-en`, `sentence-transformers/all-MiniLM-L6-v2` and
   `intfloat/multilingual-e5-large`, with dimensions read from fastembed's own model
@@ -187,14 +191,17 @@ one re-embed (see Breaking).
   after upgrading re-embeds each file once and deletes the superseded rows after
   the replacements land; subsequent runs are incremental again. This is a one-time
   cost, not a permanent regression. The automatic cleanup of the old rows happens
-  only when the upgrade runs from the checkout's original path: the legacy lockfile
-  name is derived from the **absolute** source path, so a checkout moved before
-  upgrading does not find it, has no old chunk IDs to retire, and leaves the
-  `1.2.x` rows in the collection for you to delete by hand. `--prune-orphans` also
-  reaches them, but it deletes every row in the collection that the resulting
-  manifest does not claim — including rows written by another source or another
-  application that shares that collection. Confirm the collection holds nothing
-  else you need before using it. Two cases leave rows the upgrade cannot reach:
+  only when the upgrade runs from the checkout's original path and against the same
+  database endpoint: the legacy lockfile name is derived from the **absolute**
+  source path, so a checkout moved before upgrading does not find it and has no old
+  chunk IDs to retire — and a changed URL or host selects a different server, where
+  the deletes either find nothing or remove the wrong rows, leaving the original
+  ones in place. Either way the `1.2.x` rows remain for you to delete by hand.
+  `--prune-orphans` also reaches them, but it deletes every row in the collection
+  that the resulting manifest does not claim — including rows written by another
+  source or another application that shares that collection. Confirm the collection
+  holds nothing else you need before using it. Two cases leave rows the upgrade
+  cannot reach:
   a source you had already retargeted under `1.2.x` (embedded into A and then B)
   leaves rows in A, since the lockfile now names B; and if the upgrade run itself
   targets a collection other than the one the legacy lock names (a C chosen now),

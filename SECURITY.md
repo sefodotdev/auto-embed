@@ -2,28 +2,27 @@
 
 ## Supported versions
 
-`auto-embed` is moving to the `2.x` line. On the `2.x` line only the minor holding
-the `latest` release receives security fixes.
+`auto-embed` is moving to the `2.x` line. On the `2.x` line support attaches to one
+release at a time: the release that carries the `latest` dist-tag.
 
 | Version line | Supported |
 |---|---|
-| the `2.x` minor that holds the `latest` release | Yes, from that release onwards |
+| the `2.x` release carrying `latest` | Yes |
 | `1.2.x` | Yes, until a `2.x` release carries the `latest` dist-tag |
 | `< 1.2` | No |
 
 The trigger for both transitions is a registry event, not whatever an install
 happens to pick: **a `2.x` release carrying the `latest` dist-tag**. Before that
 event `1.2.x` stays supported; from the moment a `2.x` release holds `latest`,
-`1.2.x` is end-of-life and the minor holding that release is the supported line,
-which means an earlier `2.x` minor stops receiving fixes as soon as a later one
-takes `latest`.
+`1.2.x` is end-of-life and that release is the supported one, which means an earlier
+`2.x` release stops receiving fixes as soon as a later one takes `latest`.
 
 One rule covers every artifact, however it was installed. A `2.x` release is
-supported only once it carries `latest`, and then only while it is the newest such
-release. A `2.x` published under a pre-release or staging tag, or pinned by exact
-version before promotion, is **not** covered: it gets no fixes of its own, and
-installing it early is not a support promise. If you need a fix before the `2.x`
-promotion, the supported line is still `1.2.x`.
+supported only while it is the one carrying `latest`. A `2.x` published under a
+pre-release or staging tag, or pinned by exact version before promotion, is **not**
+covered: it gets no fixes of its own, and installing it early is not a support
+promise. If you need a fix before the `2.x` promotion, the supported line is still
+`1.2.x`.
 
 Read from the registry if you are unsure which line you are on:
 
