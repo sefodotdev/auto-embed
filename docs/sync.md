@@ -72,8 +72,9 @@ first run re-embeds each source and deletes the superseded rows.
 
 `--dry-run` chunks and hashes exactly as a real run would, reports added, updated,
 unchanged, missing and would-be-deleted sources, and touches no provider, vector
-database or manifest. It needs no API key. A failed upsert leaves both the manifest
-and the collection unchanged; re-running resumes.
+database or manifest. It needs no API key. A failed upsert leaves the manifest
+unchanged but may leave already-committed batches in the collection; re-running
+resumes where it stopped.
 
 ## Refused instead of guessed
 

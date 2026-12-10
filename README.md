@@ -80,9 +80,9 @@ npx @seifkhaled/auto-embed embed ./docs/handbook.pdf
 npx @seifkhaled/auto-embed embed "./docs/**/*.md" --collection handbook
 npx @seifkhaled/auto-embed embed ./docs --collection handbook
 
-# Keep one collection matching a folder, and delete what you removed
+# Keep one collection matching a folder
 # (sync ships in the next release — see Install to build it from main)
-auto-embed sync ./docs --collection handbook --prune
+auto-embed sync ./docs --collection handbook
 ```
 
 The `init` flow asks you to pick an embedding provider, paste a key, pick a vector DB, and paste a connection. The config lives in `~/.auto-embed/config.json` with mode `0600` and is masked on display.
@@ -206,13 +206,15 @@ npx @seifkhaled/auto-embed embed ./docs --collection handbook
 # Keep an inspectable local copy of the vectors while upserting
 npx @seifkhaled/auto-embed embed ./docs --local --out-vectors docs-vectors.jsonl
 
-# Keep a collection matching a folder; see what would change first
+# Keep a collection matching a folder. The first run writes the manifest;
+# --prune only works once that manifest exists.
+auto-embed sync ./docs --collection handbook
 auto-embed sync ./docs --collection handbook --prune --dry-run
 auto-embed sync ./docs --collection handbook --prune
 
 # CI: deterministic, non-interactive
 DATABASE_URL=… auto-embed sync ./docs \
-  --provider openai --db pgvector --collection handbook --prune
+  --provider openai --db pgvector --collection handbook
 ```
 
 More patterns in [`examples/`](./examples/).
