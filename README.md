@@ -369,14 +369,15 @@ Measured on this tree, with the command that produced each number:
 |---|---|---|
 | Tests | 372 passing across 25 files | `npm test` |
 | npm archive | 197 KB packed, 830 KB unpacked | `node test/release-check.mjs` |
-| Cold start | median 191 ms over 19 `--help` runs, observed 155–418 ms at load average 3–9, against a 500 ms budget | `node test/release-check.mjs` |
+| Cold start | median 191 ms, range 155–418 ms, over 19 runs at load average 3–9; each run prints the max of its own three `--help` starts, against a 500 ms budget | `for i in $(seq 19); do node test/release-check.mjs; done` |
 
 Two caveats on those rows. The archive contains this README, so its byte count
 moves by a few hundred bytes with every edit here (`release-check` prints it to
 the byte); the rounded figures are the stable ones. Cold start is dominated by process start and machine load rather than
 by the package: the same gate reports 117 ms on an idle machine and 490 ms on a
 busy one, so the 500 ms assertion in the gate is the claim worth trusting, not any
-single sample.
+single sample. The gate prints one max-of-three per invocation; the median and
+range above come from running it 19 times.
 
 ### Product boundary
 
