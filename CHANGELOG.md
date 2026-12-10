@@ -112,11 +112,14 @@ one re-embed (see Breaking).
   (or `~/.cache/auto-embed`), or `$HF_HOME/auto-embed` when you already manage
   Hugging Face models through `HF_HOME`, with `AUTO_EMBED_CACHE_DIR` overriding
   both. Previously each working directory downloaded its own copy, so a second cwd
-  paid ~65 MB again. Six local models are now registered rather than one:
-  `BAAI/bge-small-en-v1.5`, `BAAI/bge-base-en-v1.5`, `BAAI/bge-small-en`,
+  paid ~65 MB again. Two first-use runs that start at the same moment now serialise
+  on a lock inside the cache — the loser of that race used to die on a bare `ENOENT`
+  from fastembed's `.part` rename — and a cache that is already complete takes no
+  lock and makes no network request. Six local models are now registered rather than
+  one: `BAAI/bge-small-en-v1.5`, `BAAI/bge-base-en-v1.5`, `BAAI/bge-small-en`,
   `BAAI/bge-base-en`, `sentence-transformers/all-MiniLM-L6-v2` and
-  `intfloat/multilingual-e5-large`, with dimensions read from fastembed's own
-  model metadata.
+  `intfloat/multilingual-e5-large`, with dimensions read from fastembed's own model
+  metadata.
 - **`--plan <file>` honours an explicit `--collection`.** A saved plan used to
   replace `--collection` silently; the CLI flag now wins, is validated like every
   other explicit name, and a value that only came from stored config defaults no
@@ -147,12 +150,15 @@ one re-embed (see Breaking).
 - **Derived names legal on the target DB.** `deriveCollectionName` no longer emits names
   like `h.md` (too short for Chroma) or `my-doc` (illegal in pgvector); derived
   names are normalised per target before validation.
-- **Embedding into a different collection actually writes the rows.** A lockfile is
-  keyed by source, not by target, so a run pointed at a new collection treated the
-  old lock's chunks as already present: it refreshed metadata for rows that
-  collection did not hold, wrote a lockfile claiming them, and a later run
-  returned up-to-date with an empty collection. A run whose lockfile names another
-  collection now re-embeds every chunk and replaces the destination's rows.
+- **Embedding into a different collection or vector DB actually writes the rows.** A
+  lockfile is keyed by source, not by target, so a run pointed at a new collection
+  treated the old lock's chunks as already present: it refreshed metadata for rows
+  that collection did not hold, wrote a lockfile claiming them, and a later run
+  returned up-to-date with an empty collection. The no-work fast path compared the
+  source hash and the plan, and the plan names the collection but not the vector DB,
+  so pointing one source at another DB with the same collection name wrote nothing
+  there either. Both now re-embed every chunk and replace the destination's rows: the
+  fast path requires the lock's recorded DB to be the DB the run resolved.
   Retirement intent — the `pending` replacement list and the payload-key check —
   is derived only when the lock's target matches the run's, so a key that another
   collection's payload lost can no longer trigger a delete here. That is not a
@@ -167,11 +173,6 @@ one re-embed (see Breaking).
   this run neither writes nor deletes is left as it was. So a retarget does re-embed
   and replace every chunk it writes, but the destination holds exactly this run's
   chunks only if nothing else had written to it.
-  One case is still open: changing only the vector DB while the collection name
-  stays the same — a direct `embed` at Chroma and then at pgvector on unchanged
-  bytes — is reported `up to date` by the no-work fast path, which returns before
-  the target check, so nothing is written to the second database. Point at a
-  differently named collection, or run the second target once with `--force`.
 - **A pruned source's lockfile is dropped with its vectors**, so re-adding the file
   re-embeds instead of trusting state whose rows were just deleted; and a
   checkpoint whose job has been deleted no longer lets a resumed run skip a row
