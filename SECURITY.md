@@ -2,12 +2,27 @@
 
 ## Supported versions
 
-`auto-embed` is on the `2.x` line. Only the latest minor release receives security fixes.
+`auto-embed` is moving to the `2.x` line. Once `2.0.0` is published, only the
+latest `2.x` minor release receives security fixes.
 
 | Version | Supported |
 |---|---|
-| 2.0.x   | Yes |
-| < 2.0   | No  |
+| 2.0.x   | Yes, from the release that makes it installable from npm |
+| 1.2.x   | Yes, until `2.0.0` is published with the `latest` dist-tag |
+| < 1.2   | No  |
+
+During the interim, both lines are supported and each is patched on its own
+release. A report against `1.2.5` — the version npm currently serves — is fixed
+on a `release/1.2` branch cut from the `v1.2.5` tag and published as `1.2.6`;
+`main` is not the source of that patch, and `1.2.6` is not cut from `main`. No
+such branch exists today because no `1.2.x` report is open; it is created from the
+tag when one arrives. The commitment transfers to `2.x`, and `1.2.x` becomes
+end-of-life, once `npm i @seifkhaled/auto-embed` resolves to `2.0.0` or later.
+
+Building from `main` is supported on Node 22 or newer, and a fix that lands there
+ships in the next published `2.x` release. A build from `main` is not itself a
+released artifact, so it gets no separate backport and no version of its own to
+patch.
 
 ## Reporting a vulnerability
 
