@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { hashFile, legacyLockfilePathFor, readLegacyLockfile, readLockfile } from "../src/lockfile.js";
 import { heuristicPlan } from "../src/plan/heuristic.js";
 import { hashPlan } from "../src/plan/schema.js";
+import type { Embedded } from "../src/embed/engine.js";
 
 let tmp: string;
 let cwd: string;
@@ -35,22 +36,39 @@ interface FakeDB {
   close: ReturnType<typeof vi.fn>;
   upserts: { collection: string; rows: { id: string }[] }[];
   metadataUpdates: { collection: string; rows: { id: string; meta: Record<string, unknown> }[] }[];
+  /** What the collection actually holds, keyed by chunk id. */
+  stored: Map<string, Record<string, unknown>>;
+  /** Ordered log of the mutating calls, so ordering can be asserted. */
+  writes: { op: "upsert" | "update" | "delete"; ids: string[] }[];
 }
 
 function makeFakeDb(opts: { canUpdateMetadata?: boolean } = {}): FakeDB {
   const upserts: { collection: string; rows: { id: string }[] }[] = [];
   const metadataUpdates: FakeDB["metadataUpdates"] = [];
+  const stored = new Map<string, Record<string, unknown>>();
+  const writes: FakeDB["writes"] = [];
   const db: FakeDB = {
     name: "fake-db",
     ensureCollection: vi.fn().mockResolvedValue(undefined),
     describeCollection: vi.fn().mockResolvedValue(null),
-    upsert: vi.fn().mockImplementation(async (collection: string, rows: { id: string }[]) => {
+    // Merging semantics, like Chroma's upsert: a stored row keeps the keys a
+    // previous payload had unless it is deleted first.
+    upsert: vi.fn().mockImplementation(async (collection: string, rows: Embedded[]) => {
       upserts.push({ collection, rows: rows.map((r) => ({ id: r.id })) });
+      writes.push({ op: "upsert", ids: rows.map((r) => r.id) });
+      for (const row of rows) {
+        stored.set(row.id, { ...(stored.get(row.id) ?? {}), ...row.meta });
+      }
     }),
-    deleteByIds: vi.fn().mockResolvedValue(undefined),
+    deleteByIds: vi.fn().mockImplementation(async (_collection: string, ids: string[]) => {
+      writes.push({ op: "delete", ids });
+      for (const id of ids) stored.delete(id);
+    }),
     close: vi.fn().mockResolvedValue(undefined),
     upserts,
     metadataUpdates,
+    stored,
+    writes,
   };
   if (opts.canUpdateMetadata !== false) {
     db.updateMetadata = vi.fn().mockImplementation(
@@ -59,6 +77,11 @@ function makeFakeDb(opts: { canUpdateMetadata?: boolean } = {}): FakeDB {
         rows: { id: string; meta: Record<string, unknown> }[],
       ) => {
         metadataUpdates.push({ collection, rows });
+        writes.push({ op: "update", ids: rows.map((r) => r.id) });
+        // Chroma merges here too: the stored row is never replaced.
+        for (const row of rows) {
+          stored.set(row.id, { ...(stored.get(row.id) ?? {}), ...row.meta });
+        }
       },
     );
   }
@@ -556,11 +579,11 @@ describe("runPipeline", () => {
     }
   });
 
-  it("re-embeds a retained chunk whose metadata lost a key", async () => {
+  it("drops a retired metadata key by deleting then re-upserting the chunk", async () => {
     const file = path.join(tmp, "doc.md");
     await fsp.writeFile(file, "# Guide\n\nKubernetes schedules containers in a cluster.\n");
     {
-      const { runPipeline } = await setupPipelineWithFakes();
+      const { runPipeline, db } = await setupPipelineWithFakes();
       await runPipeline({
         file,
         config: {},
@@ -568,10 +591,13 @@ describe("runPipeline", () => {
         resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
         overrides: { metadata: { owner: "ada" } },
       });
+      const [id] = [...db.stored.keys()];
+      expect(db.stored.get(id!)!.owner).toBe("ada");
     }
 
-    // The plan keeps the same text and chunker version, so the ID survives; the
-    // metadata loses `owner`, which merging adapters cannot delete on their own.
+    // Same text and chunker version, so the ID survives; `owner` disappears from
+    // the plan. The fake DB merges payload keys on upsert and update exactly like
+    // Chroma does, so only a delete followed by an upsert can remove the key.
     vi.resetModules();
     const { runPipeline, provider, db } = await setupPipelineWithFakes();
     const r = await runPipeline({
@@ -586,6 +612,17 @@ describe("runPipeline", () => {
     expect(r.keptCount).toBe(1);
     expect(provider.embed).toHaveBeenCalled();
     expect(db.metadataUpdates).toHaveLength(0);
+
+    const [id] = [...db.stored.keys()];
+    expect(db.stored.size).toBe(1);
+    expect(db.stored.get(id!)).not.toHaveProperty("owner");
+    expect(db.stored.get(id!)!.sourcePath).toBe(file);
+
+    // The delete must precede the upsert that brings the row back.
+    const retireOps = db.writes.filter(
+      (w) => w.op !== "update" && w.ids.includes(id!),
+    );
+    expect(retireOps.map((w) => w.op)).toEqual(["delete", "upsert"]);
   });
 
   it("re-embeds retained chunks when the adapter cannot refresh metadata", async () => {
