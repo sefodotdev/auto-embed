@@ -275,13 +275,19 @@ async function readOwnLeaseWithRetry(filePath: string, epoch: number): Promise<L
  * process is alive — pruning skips any lease naming a live pid — so the check is
  * a guard, not a protocol: it is what stops an overridden holder from deleting
  * the successor that replaced it.
+ *
+ * Returns whether the number is provably free of this holder: true when the lease
+ * is gone or carries somebody else's token (so the next read waits on them, not
+ * on us), false when the file could not be read or is still an empty handshake —
+ * that may be this process's own failed claim, which would be waited on as the
+ * live holder.
  */
 async function removeOwnLease(
   dir: string,
   prefix: string,
   epoch: number,
   holder: LockHolder,
-): Promise<void> {
+): Promise<boolean> {
   const leasePathForUs = leasePath(dir, prefix, epoch);
   let current: Lease | undefined;
   try {
@@ -290,11 +296,17 @@ async function removeOwnLease(
     // Unreadable after the retries, so ownership cannot be proven and the file is
     // left alone. It stays visible to other waiters, which is what keeps the
     // number excluding them; deleting on a guess would be worse.
-    return;
+    return false;
   }
-  if (!current) return;
-  if (!current.holder || current.holder.token !== holder.token) return;
-  await fsp.rm(leasePathForUs, { force: true }).catch(() => {});
+  if (!current) return true;
+  if (current.holder && current.holder.token !== holder.token) return true;
+  if (!current.holder) return false;
+  try {
+    await fsp.rm(leasePathForUs, { force: true });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -437,8 +449,14 @@ export async function acquireModelCacheLock(
         // bookkeeping unusable from one attempt to the next add up.
         claimRefusals = 0;
       } catch (err) {
-        if ((await bookkeepingFailure(err, "claim")) === "retry") continue;
-        return NO_LOCK;
+        if ((await bookkeepingFailure(err, "claim")) !== "retry") return NO_LOCK;
+        // A claim can fail once its lease file exists, and its own rollback can
+        // fail to read that file back. Retrying from there would list this
+        // process's own lease as a live holder and queue behind it until waitMs,
+        // so the cleanup is tried again here and a lease that still will not go
+        // is reported instead of waited on.
+        if (await removeOwnLease(lockDir, prefix, epoch, holder)) continue;
+        throw err;
       }
 
       // From here the epoch file is ours. Winning the exclusive create only
@@ -472,9 +490,10 @@ export async function acquireModelCacheLock(
       } catch (err) {
         // The directory listing failed, but our own file may still be readable,
         // and it carries our pid: delete it only if the token proves it is ours.
-        await removeOwnLease(lockDir, prefix, epoch, holder);
-        if ((await bookkeepingFailure(err, "verify")) === "retry") continue;
-        return NO_LOCK;
+        const cleared = await removeOwnLease(lockDir, prefix, epoch, holder);
+        if ((await bookkeepingFailure(err, "verify")) !== "retry") return NO_LOCK;
+        if (cleared) continue;
+        throw err;
       }
       if (others.length > 0) {
         await removeOwnLease(lockDir, prefix, epoch, holder);
@@ -511,8 +530,9 @@ export async function acquireModelCacheLock(
       try {
         claimed = await claimEpoch(lockDir, prefix, epoch, holder);
       } catch (err) {
-        if ((await bookkeepingFailure(err, "claim")) === "retry") continue;
-        return NO_LOCK;
+        if ((await bookkeepingFailure(err, "claim")) !== "retry") return NO_LOCK;
+        if (await removeOwnLease(lockDir, prefix, epoch, holder)) continue;
+        throw err;
       }
       if (claimed) {
         // Deciding to override and taking the number are two steps, and the
@@ -525,9 +545,10 @@ export async function acquireModelCacheLock(
           listed = await listLeases(lockDir, prefix);
           verifyRefusals = 0;
         } catch (err) {
-          await removeOwnLease(lockDir, prefix, epoch, holder);
-          if ((await bookkeepingFailure(err, "verify")) === "retry") continue;
-          return NO_LOCK;
+          const cleared = await removeOwnLease(lockDir, prefix, epoch, holder);
+          if ((await bookkeepingFailure(err, "verify")) !== "retry") return NO_LOCK;
+          if (cleared) continue;
+          throw err;
         }
         // Our write can land in an unlinked inode here too, so only our token
         // at `epoch` proves the file there is ours; one a rival owns stays.

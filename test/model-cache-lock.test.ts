@@ -373,6 +373,40 @@ describe("model cache lock", () => {
     expect(await leaseFiles()).toEqual([]);
   });
 
+  it("does not queue behind the lease its own failed claim left behind", async () => {
+    // A claim whose lease file exists can fail, and its own rollback cannot
+    // always remove that file. Retrying from there lists the leftover lease —
+    // this process's own pid — as the live holder, so acquisition waits on itself
+    // for the whole waitMs instead of reporting anything.
+    const realOpen = fsp.open;
+    let injected = false;
+    const openSpy = vi.spyOn(fsp, "open").mockImplementation(async (...args: any[]) => {
+      const handle = await (realOpen as any)(...args);
+      if (!injected && args[1] === "wx") {
+        injected = true;
+        return {
+          writeFile: async () => {
+            throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+          },
+          close: async () => {
+            await handle.close().catch(() => {});
+          },
+        };
+      }
+      return handle;
+    });
+    try {
+      await expect(
+        acquireModelCacheLock(cacheDir, KEY, { pollMs: 5, waitMs: 60_000 }),
+      ).rejects.toMatchObject({ code: "EACCES" });
+    } finally {
+      openSpy.mockRestore();
+    }
+    // The empty lease the failed write left cannot be proven ours, so it stays;
+    // what matters is that acquisition reports instead of waiting on it.
+    await fsp.rm(path.join(paths().lockDir, `${paths().leasePrefix}1`), { force: true });
+  });
+
   it("runs out of patience when post-claim verification keeps being refused", async () => {
     // Every other listing is the post-claim one: the claim lands each round, so
     // a shared budget would be reset by it every round and this would retry for
