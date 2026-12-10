@@ -2,24 +2,39 @@
 
 ## Supported versions
 
-`auto-embed` is moving to the `2.x` line. Once a `2.x` release is what
-`npm i @seifkhaled/auto-embed` installs — that is, once `2.0.0` or later carries
-the `latest` dist-tag — only the latest `2.x` minor release receives security
-fixes.
+`auto-embed` is moving to the `2.x` line. On the `2.x` line only the newest minor
+release receives security fixes.
 
-| Version | Supported |
+| Version line | Supported |
 |---|---|
-| 2.0.x   | Yes, from the release that makes it installable from npm |
-| 1.2.x   | Yes, until `2.0.0` or later carries the `latest` dist-tag |
-| < 1.2   | No  |
+| the newest `2.x` minor | Yes, from the release that makes `2.x` installable from npm |
+| `1.2.x` | Yes, until a `2.x` release carries the `latest` dist-tag |
+| `< 1.2` | No |
+
+The trigger for both transitions is a registry event, not whatever an install
+happens to pick: **a `2.x` release carrying the `latest` dist-tag**. Before that
+event `1.2.x` stays supported; from the moment a `2.x` release holds `latest`,
+`1.2.x` is end-of-life and the newest `2.x` minor is the supported line, which
+means an earlier `2.x` minor stops receiving fixes as soon as a later one becomes
+the newest.
+
+Read from the registry if you are unsure which line you are on:
+
+```bash
+npm view @seifkhaled/auto-embed dist-tags   # what `latest` points at
+auto-embed --version                       # what you actually have installed
+```
+
+An install that is engine-constrained can resolve to an older version than
+`latest` (this package needs Node 22 or newer from 2.0.0 on), so check the second
+command rather than assuming a bare `npm i` gave you the newest release.
 
 During the interim, both lines are supported and each is patched on its own
 release. A report against `1.2.5` — the version npm currently serves — is fixed
 on a `release/1.2` branch cut from the `v1.2.5` tag and published as `1.2.6`;
 `main` is not the source of that patch, and `1.2.6` is not cut from `main`. No
 such branch exists today because no `1.2.x` report is open; it is created from the
-tag when one arrives. The commitment transfers to `2.x`, and `1.2.x` becomes
-end-of-life, once `npm i @seifkhaled/auto-embed` resolves to `2.0.0` or later.
+tag when one arrives.
 
 Building from `main` is supported on Node 22 or newer, and a fix that lands there
 ships in the next published `2.x` release. A build from `main` is not itself a

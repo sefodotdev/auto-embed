@@ -155,9 +155,14 @@ one re-embed (see Breaking).
   collection's payload lost can no longer trigger a delete here. That is not a
   guarantee that a retarget deletes nothing: the stale-ID set (`diff.removed`)
   still comes from the previous target's lock and is deleted in the destination,
-  because a chunk ID is scoped to its source, not to a collection. On a retarget
-  the run replaces every row anyway, so the destination ends up holding exactly
-  this run's chunks.
+  because a chunk ID is scoped to its source, not to a collection. Write at the
+  destination still replaces only the rows this run can name: `toDelete` is
+  `diff.removed` plus `orphanedPending`, both derived from the source's own
+  lockfile, so a row sitting in the destination that was recorded under a
+  different destination's lock, or by another tool, is not identifiable and
+  stays. On a retarget the run does re-embed and replace every chunk it writes,
+  but the destination holds exactly this run's chunks only if nothing else had
+  written to it.
   One case is still open: changing only the vector DB while the collection name
   stays the same — a direct `embed` at Chroma and then at pgvector on unchanged
   bytes — is reported `up to date` by the no-work fast path, which returns before
