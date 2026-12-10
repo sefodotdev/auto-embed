@@ -1,9 +1,10 @@
+import fsp from "node:fs/promises";
 import { chunkSource } from "../chunker/index.js";
 import { countTokensSync, primeTokenizer } from "../chunker/tokens.js";
 import { Config } from "../config/index.js";
 import { EmbeddingProviderName, VectorDbName } from "../config/schema.js";
 import { AutoEmbedError, ExitCode } from "../errors.js";
-import { hashFile, lockfileSourceKey, readLockfile } from "../lockfile.js";
+import { hashFile, lockfilePathFor, lockfileSourceKey, readLockfile } from "../lockfile.js";
 import {
   CollectionManifest,
   ManifestSource,
@@ -52,6 +53,8 @@ export interface SyncSourceResult {
   status: SyncSourceStatus;
   chunkCount: number;
   embeddedCount: number;
+  /** Rows this source owned before this run and no longer claims. */
+  vectorsDeleted: number;
   tokensReused: number;
 }
 
@@ -133,6 +136,7 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
   const record = (result: SyncSourceResult, model: string): void => {
     report.sources.push(result);
     report.tokensReused += result.tokensReused;
+    report.vectorsDeleted += result.vectorsDeleted;
     const usd = estimateCost(result.tokensReused, model).usd;
     if (usd === null) usdKnown = false;
     else report.usdSaved = (report.usdSaved ?? 0) + usd;
@@ -140,7 +144,10 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
 
   for (const [sourcePath, { file, plan }] of visited) {
     if (input.dryRun) {
-      record(await previewSource({ file, plan, sourcePath, known }), plan.embeddingModel);
+      record(
+        await previewSource({ file, plan, sourcePath, known, force: input.force }),
+        plan.embeddingModel,
+      );
       continue;
     }
     const ingested = await ingestSource({ input, file, plan, sourcePath, known, baseDir });
@@ -215,6 +222,10 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
             sourcePath: candidate.source.sourcePath,
             vectors: candidate.ids.length,
           });
+          // Its vectors are gone, so the per-source lockfile no longer describes
+          // the collection. Dropping it makes a later re-add re-embed instead of
+          // trusting state whose rows were just deleted.
+          await fsp.rm(lockfilePathFor(candidate.source.sourcePath, baseDir), { force: true });
           await persist(
             [...visitedEntries, ...missingEntries.filter((e) => !pruned.has(e.sourcePath))],
           );
@@ -277,6 +288,24 @@ async function ingestSource(args: {
     );
   }
   const chunkIds = lock.chunks.map((chunk) => chunk.id);
+  // Reconcile against what this collection's manifest says the source owns, not
+  // against the lockfile: a lockfile is keyed by source, so it may describe rows
+  // written into a different collection. Whatever this entry claimed and the new
+  // chunk set no longer does is stale in *this* collection.
+  const staleIds = staleVectorIds(prior, chunkIds, known);
+  if (staleIds.length > 0) {
+    const db = await resolveVectorDb({
+      db: input.resolved.db,
+      config: input.config,
+      env: input.env ?? process.env,
+      local: input.local,
+    });
+    try {
+      await db.deleteByIds(input.collection, staleIds);
+    } finally {
+      await db.close?.();
+    }
+  }
   const status: SyncSourceStatus =
     outcome.kind === "upToDate" ? "unchanged" : prior ? "updated" : "added";
   const unchanged =
@@ -303,11 +332,31 @@ async function ingestSource(args: {
       sourcePath,
       status,
       chunkCount: chunkIds.length,
-      embeddedCount:
-        outcome.kind === "upToDate" ? 0 : outcome.embeddedCount,
+      embeddedCount: outcome.kind === "upToDate" ? 0 : outcome.embeddedCount,
+      vectorsDeleted: staleIds.length,
       tokensReused: outcome.tokensKept,
     },
   };
+}
+
+/**
+ * IDs this source's manifest entry still owns but the current chunk set does
+ * not. Rows another entry also claims are excluded: a hand-edited manifest must
+ * not turn one source's reconciliation into another's data loss.
+ */
+function staleVectorIds(
+  prior: ManifestSource | undefined,
+  current: readonly string[],
+  known: ReadonlyMap<string, ManifestSource>,
+): string[] {
+  if (!prior) return [];
+  const keep = new Set(current);
+  const claimedElsewhere = new Set<string>();
+  for (const [sourcePath, entry] of known) {
+    if (sourcePath === prior.sourcePath) continue;
+    for (const id of entry.chunkIds) claimedElsewhere.add(id);
+  }
+  return prior.chunkIds.filter((id) => !keep.has(id) && !claimedElsewhere.has(id));
 }
 
 /**
@@ -319,8 +368,9 @@ async function previewSource(args: {
   plan: EmbedPlan;
   sourcePath: string;
   known: Map<string, ManifestSource>;
+  force?: boolean;
 }): Promise<SyncSourceResult> {
-  const { file, plan, sourcePath, known } = args;
+  const { file, plan, sourcePath, known, force } = args;
   await primeTokenizer();
   const source = await parseSource(file);
   const ids: string[] = [];
@@ -333,12 +383,26 @@ async function previewSource(args: {
   const planHash = hashPlan(plan);
   const prior = known.get(sourcePath);
 
+  if (force) {
+    // A forced run re-embeds every chunk, so a preview must not claim any
+    // savings it would not deliver.
+    return {
+      sourcePath,
+      status: prior ? "updated" : "added",
+      chunkCount: ids.length,
+      embeddedCount: ids.length,
+      vectorsDeleted: 0,
+      tokensReused: 0,
+    };
+  }
+
   if (!prior) {
     return {
       sourcePath,
       status: "added",
       chunkCount: ids.length,
       embeddedCount: ids.length,
+      vectorsDeleted: 0,
       tokensReused: 0,
     };
   }
@@ -363,6 +427,7 @@ async function previewSource(args: {
     status: unchanged ? "unchanged" : "updated",
     chunkCount: ids.length,
     embeddedCount: ids.length - kept,
+    vectorsDeleted: 0,
     tokensReused: reused,
   };
 }

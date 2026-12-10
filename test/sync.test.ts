@@ -281,6 +281,85 @@ describe("runSync", () => {
     expect(await readManifest(COLLECTION, "chroma", tmp)).toBeNull();
   });
 
+  it("re-embeds a source that is pruned and then comes back", async () => {
+    await writeSource("a.md", "# A\n\nalpha body text.\n");
+    await writeSource("b.md", "# B\n\nbeta body text that returns one day.\n");
+    await runSync(syncInput(["a.md", "b.md"]));
+    await fsp.rm(path.join(tmp, "b.md"));
+    await runSync(syncInput(["a.md"], { prune: true }));
+
+    // Pruning drops the vectors *and* the lockfile, so the same bytes coming
+    // back must re-embed instead of looking up to date.
+    await writeSource("b.md", "# B\n\nbeta body text that returns one day.\n");
+    const { db, provider } = installFakes();
+    const report = await runSync(syncInput(["a.md", "b.md"]));
+
+    expect(provider.embed).toHaveBeenCalled();
+    expect(report.sources).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ sourcePath: "b.md", status: "added" }),
+      ]),
+    );
+    const restored = await lockIds("b.md");
+    expect(restored.every((id) => db.rows.has(id))).toBe(true);
+    expect(await manifestSourcePaths()).toEqual(["a.md", "b.md"]);
+  });
+
+  it("deletes the vectors a source left behind in a collection it returns to", async () => {
+    await writeSource("a.md", "# A\n\nfirst wording of the document body.\n");
+    await runSync(syncInput(["a.md"]));
+    const v1Ids = await lockIds("a.md");
+
+    await writeSource("a.md", "# A\n\ncompletely rewritten wording, nothing shared.\n");
+    await runSync({
+      ...syncInput([]),
+      files: [{ file: "a.md", plan: planFor("a.md", "manual") }],
+      collection: "manual",
+    });
+    const v2Ids = await lockIds("a.md");
+    expect(v2Ids).not.toEqual(v1Ids);
+
+    const { db } = installFakes();
+    const report = await runSync(syncInput(["a.md"]));
+
+    const deleted = db.deleteByIds.mock.calls.flatMap((call) => call[1] as string[]);
+    expect(new Set(deleted)).toEqual(new Set(v1Ids));
+    expect(report.sources[0]!.vectorsDeleted).toBe(v1Ids.length);
+    expect(report.vectorsDeleted).toBe(v1Ids.length);
+  });
+
+  it("honours --force in a dry run", async () => {
+    await writeSource("a.md", "# A\n\nalpha body text.\n");
+    await runSync(syncInput(["a.md"]));
+
+    const { provider } = installFakes();
+    const report = await runSync(syncInput(["a.md"], { force: true, dryRun: true }));
+
+    expect(report.sources).toEqual([
+      expect.objectContaining({
+        sourcePath: "a.md",
+        status: "updated",
+        embeddedCount: 1,
+        tokensReused: 0,
+      }),
+    ]);
+    expect(provider.embed).not.toHaveBeenCalled();
+  });
+
+  it("prunes the last source when the run has nothing left to ingest", async () => {
+    await writeSource("only.md", "# Only\n\nthis document is about to disappear.\n");
+    await runSync(syncInput(["only.md"]));
+    const onlyIds = await lockIds("only.md");
+    await fsp.rm(path.join(tmp, "only.md"));
+
+    const { db } = installFakes();
+    const report = await runSync(syncInput([], { prune: true }));
+
+    expect(report.pruned).toEqual([{ sourcePath: "only.md", vectors: onlyIds.length }]);
+    expect(db.deleteByIds).toHaveBeenCalledTimes(1);
+    expect(await manifestSourcePaths()).toEqual([]);
+  });
+
   it("shows exactly what a --prune dry run would delete without deleting it", async () => {
     await writeSource("a.md", "# A\n\nalpha body text.\n");
     await writeSource("b.md", "# B\n\nbeta body text.\n");

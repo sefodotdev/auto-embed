@@ -19,9 +19,21 @@ const IGNORED_DIRECTORY_NAMES = new Set([
   "chroma",
 ]);
 
+export interface ExpandInputOptions {
+  /**
+   * Accept an existing directory that currently holds no files instead of
+   * failing. `sync` needs it: a collection whose last document was deleted must
+   * still reconcile (and prune) from its manifest. A path that does not exist,
+   * and a glob that matches nothing, still error — a typo must never be read as
+   * "everything is gone".
+   */
+  allowEmptyDirectory?: boolean;
+}
+
 export async function expandInputArgs(
   inputs: readonly string[],
   cwd: string = process.cwd(),
+  options: ExpandInputOptions = {},
 ): Promise<string[]> {
   const resolved = new Set<string>();
 
@@ -52,6 +64,7 @@ export async function expandInputArgs(
     }
 
     if (matches.length === 0) {
+      if (options.allowEmptyDirectory && directStat?.isDirectory()) continue;
       throw new AutoEmbedError(
         `Input matched no files: ${input}`,
         ExitCode.UserConfig,

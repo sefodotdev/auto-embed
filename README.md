@@ -214,6 +214,9 @@ How reconciliation works:
   chunk IDs, embedding model, and dimensions.
 - A source in the manifest that this run did not visit is reported as missing.
   With `--prune` its vectors are deleted; without it they are left alone.
+- An input directory that is now empty still reconciles, so deleting a
+  collection's last document and re-running `sync <dir> --prune` removes it. A
+  path that does not exist, or a glob that matches nothing, is still an error.
 - `--prune` deletes exactly the chunk IDs the entry owns, and only after every
   upsert in this run has succeeded. It never deletes a row it cannot attribute
   to an entry, and it refuses to run when no manifest exists (exit code `1`)

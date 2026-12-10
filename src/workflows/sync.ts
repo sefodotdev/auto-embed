@@ -48,7 +48,9 @@ export async function runSyncWorkflow(
 ): Promise<void> {
   await withInterruptSignal(async (signal) => {
     const opts = applyLocalShortcut(rawOpts);
-    const files = await expandInputArgs(inputArgs);
+    const files = await expandInputArgs(inputArgs, process.cwd(), {
+      allowEmptyDirectory: true,
+    });
     const cfg = await loadConfig();
     const db = resolveDbName(opts, cfg);
     const { provider, model } = resolveModelFromConfig(opts, cfg);

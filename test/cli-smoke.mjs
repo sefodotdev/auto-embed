@@ -158,6 +158,22 @@ try {
   assert.match(blindPrune.stderr, /no manifest/i);
   assert.match(blindPrune.stderr, /without --prune/);
 
+  // An existing empty directory is a legal sync source: that is how a collection
+  // whose last document was deleted gets reconciled. `embed` still refuses it.
+  await mkdir(path.join(tmp, "empty-docs"), { recursive: true });
+  const emptySync = run([
+    "sync",
+    "empty-docs",
+    "--dry-run",
+    "--collection",
+    "smoke",
+    "--db",
+    "chroma",
+  ]);
+  assert.match(emptySync.stdout, /sync summary \(dry run\): 0 added/);
+  const emptyEmbed = run(["embed", "empty-docs", "--dry-run"], 1);
+  assert.match(emptyEmbed.stderr, /matched no files/i);
+
   process.stdout.write("CLI smoke tests passed.\n");
 } finally {
   await rm(tmp, { recursive: true, force: true });
