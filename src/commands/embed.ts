@@ -29,7 +29,6 @@ export function buildEmbedCommand(): Command {
     .option("--dry-run", "show what would happen; embed nothing")
     .option("--show-chunks", "write all would-be chunks to a .txt file; embed nothing")
     .option("--out-vectors <path>", "also atomically write all vectors to one .jsonl")
-    .option("-y, --yes", "non-interactive mode")
     .action((inputArgs: string[], opts: EmbedWorkflowOptions) =>
       runEmbedWorkflow(inputArgs, opts),
     );

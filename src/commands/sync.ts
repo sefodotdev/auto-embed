@@ -19,7 +19,6 @@ export function buildSyncCommand(): Command {
     .option("--batch-size <n>", "embedding batch size", parseInteger)
     .option("--concurrency <n>", "parallel embedding requests", parseInteger)
     .option("--force", "re-embed every chunk even when its vector is current")
-    .option("-y, --yes", "non-interactive mode")
     .action((inputArgs: string[], opts: SyncWorkflowOptions) =>
       runSyncWorkflow(inputArgs, opts),
     );

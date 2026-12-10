@@ -48,7 +48,6 @@ export interface EmbedWorkflowOptions {
   dryRun?: boolean;
   showChunks?: boolean;
   outVectors?: string;
-  yes?: boolean;
 }
 
 export async function runEmbedWorkflow(

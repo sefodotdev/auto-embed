@@ -589,7 +589,6 @@ function toWorkflowOptions(draft: WorkflowDraft): EmbedWorkflowOptions {
     batchSize: draft.batchSize,
     concurrency: draft.concurrency,
     force: draft.force,
-    yes: true,
   };
 }
 
@@ -619,7 +618,6 @@ export function equivalentCommand(draft: WorkflowDraft): string {
   if (draft.batchSize !== undefined) args.push("--batch-size", String(draft.batchSize));
   if (draft.concurrency !== undefined) args.push("--concurrency", String(draft.concurrency));
   if (draft.force) args.push("--force");
-  args.push("--yes");
   return args.map(shellQuote).join(" ");
 }
 
