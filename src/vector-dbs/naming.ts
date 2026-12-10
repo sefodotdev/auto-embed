@@ -1,3 +1,4 @@
+import { isIP } from "node:net";
 import { VectorDbName } from "../config/schema.js";
 import { AutoEmbedError, ExitCode } from "../errors.js";
 
@@ -10,6 +11,8 @@ export interface CollectionNameRule {
   readonly separator: "-" | "_";
   /** Human-readable form of the rule, used in error messages. */
   readonly description: string;
+  /** Extra DB-specific restrictions the pattern cannot express. */
+  readonly extra?: (name: string) => boolean;
 }
 
 /**
@@ -19,13 +22,16 @@ export interface CollectionNameRule {
 export const COLLECTION_NAME_RULES: Record<VectorDbName, CollectionNameRule> = {
   // Chroma 3.x server error: "Expected a name containing 3-512 characters
   // from [a-zA-Z0-9._-], starting and ending with a character in [a-zA-Z0-9]".
+  // Its validator (rust/types/src/validators.rs) also rejects names containing
+  // ".." and names that parse as an IP address.
   chroma: {
     minLength: 3,
     maxLength: 512,
     pattern: /^[a-zA-Z0-9][a-zA-Z0-9._-]*[a-zA-Z0-9]$/,
     separator: "-",
     description:
-      "3-512 characters from [a-zA-Z0-9._-], starting and ending with an alphanumeric character",
+      '3-512 characters from [a-zA-Z0-9._-], starting and ending with an alphanumeric character, without ".." and not an IP address',
+    extra: (name) => !name.includes("..") && isIP(name) === 0,
   },
   // pgvector tables are PostgreSQL identifiers. The adapter quotes the name
   // but rejects anything outside [a-z_][a-z0-9_]* (VALID_TABLE in
@@ -57,14 +63,20 @@ export const COLLECTION_NAME_RULES: Record<VectorDbName, CollectionNameRule> = {
     maxLength: 255,
     pattern: /^[^<>:"/\\|?*\0]{1,255}$/,
     separator: "-",
-    description: '1-255 characters without < > : " / \\ | ? * or NUL',
+    description: '1-255 characters without < > : " / \\ | ? * or NUL, excluding "." and ".."',
+    // The REST client inserts the name straight into /collections/{name}, so
+    // "." and ".." would be resolved as path segments by the HTTP client.
+    extra: (name) => name !== "." && name !== "..",
   },
 };
 
 export function isValidCollectionName(name: string, db: VectorDbName): boolean {
   const rule = COLLECTION_NAME_RULES[db];
   return (
-    name.length >= rule.minLength && name.length <= rule.maxLength && rule.pattern.test(name)
+    name.length >= rule.minLength &&
+    name.length <= rule.maxLength &&
+    rule.pattern.test(name) &&
+    (rule.extra?.(name) ?? true)
   );
 }
 

@@ -75,6 +75,29 @@ const ROWS: Row[] = [
     derived: { chroma: "handbook", pgvector: "handbook", pinecone: "handbook", qdrant: "handbook" },
     explicitLegal: { chroma: true, pgvector: true, pinecone: true, qdrant: true },
   },
+  {
+    label: "dotted version",
+    value: "docs.v1",
+    derived: { chroma: "docs-v1", pgvector: "docs_v1", pinecone: "docs-v1", qdrant: "docs-v1" },
+    explicitLegal: { chroma: true, pgvector: false, pinecone: false, qdrant: true },
+  },
+  {
+    label: "double period",
+    value: "a..b",
+    derived: { chroma: "a-b", pgvector: "a_b", pinecone: "a-b", qdrant: "a-b" },
+    explicitLegal: { chroma: false, pgvector: false, pinecone: false, qdrant: true },
+  },
+  {
+    label: "IP address",
+    value: "127.0.0.1",
+    derived: {
+      chroma: "127-0-0-1",
+      pgvector: "_127_0_0_1",
+      pinecone: "127-0-0-1",
+      qdrant: "127-0-0-1",
+    },
+    explicitLegal: { chroma: false, pgvector: false, pinecone: false, qdrant: true },
+  },
 ];
 
 describe.each(TARGETS)("collection names for %s", (db) => {
@@ -101,6 +124,12 @@ describe.each(TARGETS)("collection names for %s", (db) => {
 });
 
 describe("assertCollectionName", () => {
+  it("rejects qdrant path-segment names but keeps dotted names", () => {
+    expect(() => assertCollectionName(".", "qdrant")).toThrow(/invalid collection name/);
+    expect(() => assertCollectionName("..", "qdrant")).toThrow(/invalid collection name/);
+    expect(() => assertCollectionName("docs.v1", "qdrant")).not.toThrow();
+  });
+
   it("names the rule and suggests a legal alternative", () => {
     try {
       assertCollectionName("my-doc", "pgvector");

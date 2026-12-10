@@ -192,6 +192,11 @@ async function resolvePlan(
     collection: opts.collection,
     metadata: opts.metadataValues ?? (opts.metadata ? parseMetadata(opts.metadata) : undefined),
   };
+  // Reject an explicit --collection before the planner can spend a provider
+  // request on a name we already know the target DB refuses.
+  if (baseOverrides.collection !== undefined) {
+    assertCollectionName(baseOverrides.collection, db);
+  }
   let plan: EmbedPlan;
   if (opts.plan === true) {
     const { provider, apiKey } = resolvePlannerProvider(process.env, cfg);
