@@ -104,17 +104,24 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
   const dim = await provider.dimensions(plan.embeddingModel);
 
   const lock = await readLockfile(input.file);
+  const oldIds = lock?.chunks.map((c) => c.id) ?? [];
+  const newIds = chunks.map((c) => c.id);
+  const diff = diffChunks(oldIds, newIds);
+
   if (lock && !input.force) {
     const integrityIssue = lockfileIntegrityCheck(lock, input.resolved, plan, dim);
     if (integrityIssue) {
       throw new AutoEmbedError(integrityIssue.message, ExitCode.Integrity, integrityIssue.hint);
     }
+    // Membership, not position: identical bytes must yield the same chunk set in
+    // any order, and an unchanged file must cost zero API calls.
     if (
       !input.captureVectors &&
       lock.sourceHash === sourceHash &&
       lock.planHash === planHash &&
       lock.chunks.length === chunks.length &&
-      lock.chunks.every((c, i) => c.id === chunks[i]!.id)
+      diff.added.length === 0 &&
+      diff.removed.length === 0
     ) {
       await removeJob({
         sourcePath: input.file,
@@ -145,13 +152,12 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
     local: input.local,
   });
 
-  const oldIds = lock?.chunks.map((c) => c.id) ?? [];
-  const newIds = chunks.map((c) => c.id);
-  const diff = diffChunks(oldIds, newIds);
-
+  // Membership, not position: a chunk is unchanged when its content-addressed
+  // ID is anywhere in the previous lock, so reordering sections re-embeds nothing.
+  const keptIds = new Set(diff.kept);
   const toEmbed = input.force || input.captureVectors
     ? chunks
-    : chunks.filter((c, i) => !lock || !lock.chunks[i] || lock.chunks[i]!.id !== c.id);
+    : chunks.filter((c) => !keptIds.has(c.id));
 
   const jobSpec: JobSpec = {
     sourcePath: input.file,

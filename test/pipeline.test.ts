@@ -197,6 +197,123 @@ describe("runPipeline", () => {
     expect(callsWithTexts.length).toBeLessThan(2);
   });
 
+  it("re-embeds only the inserted section after an insertion near the top", async () => {
+    const file = path.join(tmp, "guide.md");
+    const sections = Array.from(
+      { length: 12 },
+      (_, i) =>
+        `## Section ${i + 1}\n\nParagraph ${i + 1} explains one topic in enough words to form ` +
+        `a chunk of its own, with a second sentence so the tokenizer treats it as prose.`,
+    );
+    const doc = (bodies: string[]) => `# Guide\n\n${bodies.join("\n\n")}\n`;
+    await fsp.writeFile(file, doc(sections));
+    {
+      const { runPipeline } = await setupPipelineWithFakes();
+      await runPipeline({
+        file,
+        config: {},
+        env: {},
+        resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+      });
+    }
+
+    await fsp.writeFile(
+      file,
+      doc([sections[0]!, "## Newcomer\n\nA short inserted section.", ...sections.slice(1)]),
+    );
+    vi.resetModules();
+    const { runPipeline, provider, db } = await setupPipelineWithFakes();
+    const r = await runPipeline({
+      file,
+      config: {},
+      env: {},
+      resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+    });
+
+    expect(r.kind).toBe("embedded");
+    if (r.kind !== "embedded") throw new Error("type guard");
+    expect(r.addedCount).toBe(1);
+    expect(r.removedCount).toBe(0);
+    expect(r.keptCount).toBe(12);
+    const embeddedTexts = provider.embed.mock.calls.flatMap((c) => c[0] as string[]);
+    expect(embeddedTexts).toHaveLength(1);
+    expect(embeddedTexts[0]).toContain("A short inserted section.");
+    expect(db.upsert).toHaveBeenCalledTimes(1);
+    expect(db.deleteByIds).not.toHaveBeenCalled();
+  });
+
+  it("re-embeds nothing when sections are only reordered", async () => {
+    const file = path.join(tmp, "doc.md");
+    const sections = ["# A", "alpha body text", "# B", "beta body text", "# C", "gamma body text"];
+    await fsp.writeFile(file, `${sections.join("\n")}\n`);
+    {
+      const { runPipeline } = await setupPipelineWithFakes();
+      await runPipeline({
+        file,
+        config: {},
+        env: {},
+        resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+      });
+    }
+
+    await fsp.writeFile(
+      file,
+      ["# C", "gamma body text", "# A", "alpha body text", "# B", "beta body text"].join("\n") + "\n",
+    );
+    vi.resetModules();
+    const { runPipeline, provider, db } = await setupPipelineWithFakes();
+    const r = await runPipeline({
+      file,
+      config: {},
+      env: {},
+      resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+    });
+
+    expect(r.kind).toBe("embedded");
+    if (r.kind !== "embedded") throw new Error("type guard");
+    expect(r.addedCount).toBe(0);
+    expect(r.keptCount).toBe(3);
+    expect(provider.embed).not.toHaveBeenCalled();
+    expect(db.upsert).not.toHaveBeenCalled();
+    expect(db.deleteByIds).not.toHaveBeenCalled();
+  });
+
+  it("keeps idempotency when the checkout moves, lockfiles included", async () => {
+    const first = path.join(tmp, "checkout-a");
+    const second = path.join(tmp, "checkout-b");
+    await fsp.mkdir(first, { recursive: true });
+    await fsp.writeFile(
+      path.join(first, "guide.md"),
+      "# Guide\n\nKubernetes operates containers in a cluster.\n",
+    );
+    {
+      process.chdir(first);
+      const { runPipeline } = await setupPipelineWithFakes();
+      await runPipeline({
+        file: "guide.md",
+        config: {},
+        env: {},
+        resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+      });
+    }
+
+    // A move (or a fresh clone of the same layout) carries .auto-embed along.
+    await fsp.rename(first, second);
+    process.chdir(second);
+    vi.resetModules();
+    const { runPipeline, provider, db } = await setupPipelineWithFakes();
+    const r = await runPipeline({
+      file: "guide.md",
+      config: {},
+      env: {},
+      resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+    });
+
+    expect(r.kind).toBe("upToDate");
+    expect(provider.embed).not.toHaveBeenCalled();
+    expect(db.upsert).not.toHaveBeenCalled();
+  });
+
   it("refuses to mix dimensions when the model dim changes", async () => {
     const file = path.join(tmp, "doc.txt");
     await fsp.writeFile(file, "hello world content for dimension test.");

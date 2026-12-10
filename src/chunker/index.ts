@@ -7,12 +7,50 @@ import { DEFAULT_SEPARATORS, recursiveSplit, TokenCounter } from "./recursive.js
 import { countTokensSync, primeTokenizer } from "./tokens.js";
 
 /** Bump on ANY chunker algorithm change. Invalidates all lockfiles. */
-export const CHUNKER_VERSION = "5";
+export const CHUNKER_VERSION = "6";
 
 export interface Chunk {
   id: string;
   text: string;
   meta: Record<string, unknown>;
+}
+
+/**
+ * A chunk's place in the document's *structure* rather than in its byte stream:
+ * the heading breadcrumb for markdown/html/docx, the page for pdf, the JSON path
+ * for structured documents, the record's row/line for csv/jsonl. Unstructured
+ * sources fall back to one "block" locator. Deliberately excludes document-wide
+ * chunk offsets: inserting a section must not shift any other chunk's locator.
+ */
+function structuralLocator(meta: Record<string, unknown>): string {
+  if (Array.isArray(meta.headerPath)) {
+    const headers = meta.headerPath.filter(
+      (header): header is string => typeof header === "string" && header.trim() !== "",
+    );
+    return `header:${JSON.stringify(headers)}`;
+  }
+  if (typeof meta.pageNumber === "number") return `page:${meta.pageNumber}`;
+  if (typeof meta.keyPath === "string") return `key:${meta.keyPath}`;
+  if (typeof meta.row === "number") return `row:${meta.row}`;
+  if (typeof meta.line === "number") return `line:${meta.line}`;
+  return "block";
+}
+
+/**
+ * ID source for the chunks of one document. The in-block ordinal counts how many
+ * byte-identical chunks already claimed the same structural locator: it keeps a
+ * structural unit split across several chunks, and two copies of the same
+ * paragraph in different sections, distinct. Any edit elsewhere in the document
+ * leaves a chunk's locator and ordinal alone, so its ID survives.
+ */
+function createChunkIdFor(): (locator: string, text: string) => string {
+  const claimed = new Map<string, number>();
+  return (locator, text) => {
+    const key = `${locator}\u0000${text}`;
+    const ordinal = claimed.get(key) ?? 0;
+    claimed.set(key, ordinal + 1);
+    return chunkId(locator, ordinal, text);
+  };
 }
 
 export async function chunkDocument(
@@ -43,6 +81,7 @@ export async function* chunkSource(
     return;
   }
 
+  const chunkIds = createChunkIdFor();
   let sectionIndex = 0;
   let chunkIndex = 0;
   for await (const section of source.sections()) {
@@ -58,6 +97,7 @@ export async function* chunkSource(
         chunkInSection,
         chunkIndex,
         text,
+        chunkIds,
       );
       if (!chunk) continue;
       yield chunk;
@@ -73,6 +113,7 @@ async function* chunkStreamingText(
   plan: EmbedPlan,
   countTokens: TokenCounter,
 ): AsyncGenerator<Chunk> {
+  const chunkIds = createChunkIdFor();
   let buffer = "";
   let baseMeta: Record<string, unknown> = {};
   let chunkIndex = 0;
@@ -87,7 +128,7 @@ async function* chunkStreamingText(
     if (pieces.length < 2) continue;
     const carry = pieces.pop() ?? "";
     for (const piece of pieces) {
-      const chunk = createChunk(source, plan, baseMeta, 0, chunkIndex, chunkIndex, piece);
+      const chunk = createChunk(source, plan, baseMeta, 0, chunkIndex, chunkIndex, piece, chunkIds);
       if (!chunk) continue;
       yield chunk;
       chunkIndex++;
@@ -96,7 +137,7 @@ async function* chunkStreamingText(
   }
 
   for (const piece of await splitStreamingBuffer(buffer, baseMeta, source, plan, countTokens)) {
-    const chunk = createChunk(source, plan, baseMeta, 0, chunkIndex, chunkIndex, piece);
+    const chunk = createChunk(source, plan, baseMeta, 0, chunkIndex, chunkIndex, piece, chunkIds);
     if (!chunk) continue;
     yield chunk;
     chunkIndex++;
@@ -143,6 +184,7 @@ function createChunk(
   chunkInSection: number,
   chunkIndex: number,
   text: string,
+  chunkIds: (locator: string, text: string) => string,
 ): Chunk | null {
   const trimmed = text.trim();
   if (!trimmed) return null;
@@ -156,7 +198,7 @@ function createChunk(
     chunkIndex,
   };
   return {
-    id: chunkId(source.sourcePath, chunkIndex, trimmed),
+    id: chunkIds(structuralLocator(sectionMeta), trimmed),
     text: trimmed,
     meta,
   };
@@ -308,16 +350,21 @@ function runRecursive(
 }
 
 /**
- * Deterministic chunk ID: sha256(sourcePath + index + chunkerVersion + text)[:16].
- * Must not depend on Date.now(), Math.random(), or any other non-content input.
+ * Deterministic chunk ID: sha256(domain + chunkerVersion + locator + ordinal + text)[:16].
+ * Content-addressed on top of a structural locator, so an edit re-embeds only the
+ * chunks whose text or structure changed, and a moved checkout (or a different
+ * document with the same text) does not re-embed anything. Must not depend on
+ * Date.now(), Math.random(), the absolute source path, or any other ambient input.
  */
-export function chunkId(sourcePath: string, index: number, text: string): string {
+export function chunkId(locator: string, ordinal: number, text: string): string {
   const h = crypto.createHash("sha256");
-  h.update(sourcePath);
-  h.update("\u0000");
-  h.update(String(index));
+  h.update("auto-embed:chunk:v1");
   h.update("\u0000");
   h.update(CHUNKER_VERSION);
+  h.update("\u0000");
+  h.update(locator);
+  h.update("\u0000");
+  h.update(String(ordinal));
   h.update("\u0000");
   h.update(text);
   return h.digest("hex").slice(0, 16);

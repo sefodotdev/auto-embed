@@ -13,28 +13,29 @@ import {
 } from "../src/chunker/recursive.js";
 import { splitMarkdownSection } from "../src/chunker/markdown.js";
 import { parseFile } from "../src/parsers/index.js";
+import { splitMarkdownByHeaders } from "../src/parsers/markdown.js";
 import { heuristicPlan } from "../src/plan/heuristic.js";
 
 const here = path.dirname(url.fileURLToPath(import.meta.url));
 const fx = (name: string) => path.join(here, "fixtures", "parsers", name);
 
 describe("chunkId determinism", () => {
-  it("is stable for the same (path, index, text)", () => {
-    const a = chunkId("/a/b.md", 3, "hello world");
-    const b = chunkId("/a/b.md", 3, "hello world");
+  it("is stable for the same (locator, ordinal, text)", () => {
+    const a = chunkId('header:["Guide"]', 0, "hello world");
+    const b = chunkId('header:["Guide"]', 0, "hello world");
     expect(a).toBe(b);
     expect(a).toHaveLength(16);
   });
 
-  it("changes when any input changes", () => {
-    const base = chunkId("/a/b.md", 3, "hello world");
-    expect(chunkId("/a/c.md", 3, "hello world")).not.toBe(base);
-    expect(chunkId("/a/b.md", 4, "hello world")).not.toBe(base);
-    expect(chunkId("/a/b.md", 3, "hello world!")).not.toBe(base);
+  it("changes when the locator, ordinal, or text changes", () => {
+    const base = chunkId('header:["Guide"]', 0, "hello world");
+    expect(chunkId('header:["Appendix"]', 0, "hello world")).not.toBe(base);
+    expect(chunkId('header:["Guide"]', 1, "hello world")).not.toBe(base);
+    expect(chunkId('header:["Guide"]', 0, "hello world!")).not.toBe(base);
   });
 
   it("uses CHUNKER_VERSION in the hash", () => {
-    expect(CHUNKER_VERSION).toBe("5");
+    expect(CHUNKER_VERSION).toBe("6");
   });
 });
 
@@ -392,5 +393,70 @@ describe("chunkDocument", () => {
     expect(chunks.length).toBeGreaterThan(1);
     await primeTokenizer();
     expect(chunks.every((chunk) => countTokensSync(chunk.text) <= 100)).toBe(true);
+  });
+});
+
+describe("content-addressed chunk identity", () => {
+  const sections = Array.from(
+    { length: 12 },
+    (_, index) =>
+      `## Section ${index + 1}\n\n` +
+      `Paragraph ${index + 1} of the guide explains one topic in enough words to form a chunk ` +
+      `on its own, with a second sentence so the tokenizer treats it as prose.`,
+  );
+  const doc = (bodies: string[]) => `# Guide\n\n${bodies.join("\n\n")}\n`;
+  const plan = () =>
+    heuristicPlan({ sourcePath: "guide.md", embeddingModel: "text-embedding-3-small" });
+  const ids = async (sourcePath: string, text: string): Promise<string[]> => {
+    const chunks = await chunkDocument(
+      { sourcePath, contentType: "markdown", sections: await splitMarkdownByHeaders(text) },
+      plan(),
+    );
+    return chunks.map((chunk) => chunk.id);
+  };
+
+  it("keeps every other chunk when a section is inserted near the top", async () => {
+    const before = await ids("guide.md", doc(sections));
+    const after = await ids(
+      "guide.md",
+      doc([sections[0]!, "## Newcomer\n\nA short inserted section.", ...sections.slice(1)]),
+    );
+
+    const afterSet = new Set(after);
+    expect(before.length).toBe(12);
+    expect(after.length).toBe(13);
+    expect(before.filter((id) => afterSet.has(id))).toHaveLength(12);
+  });
+
+  it("does not depend on where the checkout lives", async () => {
+    const text = doc(sections);
+    const a = await ids("/tmp/p1/guide.md", text);
+    const b = await ids("/tmp/p2/guide.md", text);
+    expect(a).toEqual(b);
+  });
+
+  it("distinguishes byte-identical chunks in different sections", async () => {
+    const body = { summary: "Identical body text that appears twice in one document." };
+    const chunks = await chunkDocument(
+      {
+        sourcePath: "guide.json",
+        contentType: "json",
+        sections: [
+          { text: JSON.stringify(body, null, 2), meta: { keyPath: "first" } },
+          { text: JSON.stringify(body, null, 2), meta: { keyPath: "second" } },
+        ],
+      },
+      heuristicPlan({ sourcePath: "guide.json", embeddingModel: "text-embedding-3-small" }),
+    );
+    expect(chunks).toHaveLength(2);
+    expect(chunks[0]!.text).toBe(chunks[1]!.text);
+    expect(chunks[0]!.id).not.toBe(chunks[1]!.id);
+  });
+
+  it("re-embeds nothing when sections are merely reordered", async () => {
+    const before = await ids("guide.md", doc(sections));
+    const after = await ids("guide.md", doc([...sections].reverse()));
+    expect(after).not.toEqual(before);
+    expect([...after].sort()).toEqual([...before].sort());
   });
 });

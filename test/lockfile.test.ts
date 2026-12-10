@@ -8,6 +8,7 @@ import {
   Lockfile,
   lockfileExists,
   lockfilePathFor,
+  lockfileSourceKey,
   readLockfile,
   writeLockfile,
 } from "../src/lockfile.js";
@@ -61,6 +62,37 @@ describe("lockfilePathFor", () => {
   });
 });
 
+describe("lockfile identity across checkouts", () => {
+  it("keys the same file the same way in a different checkout directory", async () => {
+    const a = path.join(tmp, "checkout-a");
+    const b = path.join(tmp, "checkout-b");
+    await fsp.mkdir(a, { recursive: true });
+    await fsp.mkdir(b, { recursive: true });
+    await fsp.writeFile(path.join(a, "guide.md"), "# guide");
+    await fsp.writeFile(path.join(b, "guide.md"), "# guide");
+
+    expect(path.basename(lockfilePathFor(path.join(a, "guide.md"), a))).toBe(
+      path.basename(lockfilePathFor(path.join(b, "guide.md"), b)),
+    );
+  });
+
+  it("persists the source path relative to the base directory", async () => {
+    const dir = path.join(tmp, "docs");
+    await fsp.mkdir(dir, { recursive: true });
+    const source = path.join(dir, "guide.md");
+    await fsp.writeFile(source, "# guide");
+
+    await writeLockfile(fakeLock({ sourcePath: source }), tmp);
+    const back = await readLockfile(source, tmp);
+    expect(back?.sourcePath).toBe("docs/guide.md");
+  });
+
+  it("falls back to the absolute path for a source outside the base directory", () => {
+    const outside = path.join(os.tmpdir(), "elsewhere", "guide.md");
+    expect(lockfileSourceKey(outside, tmp)).toBe(outside);
+  });
+});
+
 describe("hashFile", () => {
   it("is the same for two reads of the same file", async () => {
     const file = path.join(tmp, "x.txt");
@@ -100,7 +132,8 @@ describe("read/write lockfile", () => {
     const written = await writeLockfile(lock, tmp);
     expect(lockfileExists(lock.sourcePath, tmp)).toBe(true);
     const back = await readLockfile(lock.sourcePath, tmp);
-    expect(back).toEqual(lock);
+    // The persisted sourcePath is relative to the lockfile's base directory.
+    expect(back).toEqual({ ...lock, sourcePath: path.relative(tmp, lock.sourcePath) });
     expect(written).toBe(lockfilePathFor(lock.sourcePath, tmp));
   });
 

@@ -28,10 +28,27 @@ export const LockfileSchema = z.object({
 });
 export type Lockfile = z.infer<typeof LockfileSchema>;
 
-/** Lockfile path: ./.auto-embed/<sha256(absPath)[:16]>.lock.json. */
+/**
+ * Identity a lockfile is keyed by: the source path relative to `baseDir`, so a
+ * checkout that moves keeps its idempotency state (and a fresh CI clone with the
+ * same layout reuses the committed lockfiles). A source outside `baseDir` has no
+ * stable relative form — `../` would encode the absolute prefix right back — so
+ * it deliberately falls back to the absolute path.
+ */
+export function lockfileSourceKey(sourcePath: string, baseDir: string = process.cwd()): string {
+  const base = path.resolve(baseDir);
+  const abs = path.resolve(base, sourcePath);
+  const rel = path.relative(base, abs);
+  if (!rel || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    return abs;
+  }
+  return rel.split(path.sep).join("/");
+}
+
+/** Lockfile path: <baseDir>/.auto-embed/<sha256(sourceKey)[:16]>.lock.json. */
 export function lockfilePathFor(sourcePath: string, baseDir: string = process.cwd()): string {
-  const abs = path.resolve(sourcePath);
-  const id = crypto.createHash("sha256").update(abs).digest("hex").slice(0, 16);
+  const key = lockfileSourceKey(sourcePath, baseDir);
+  const id = crypto.createHash("sha256").update(key).digest("hex").slice(0, 16);
   return path.join(baseDir, LOCKFILE_DIR, `${id}.lock.json`);
 }
 
@@ -79,10 +96,12 @@ export async function readLockfile(sourcePath: string, baseDir?: string): Promis
 }
 
 export async function writeLockfile(lock: Lockfile, baseDir?: string): Promise<string> {
-  const lockPath = lockfilePathFor(lock.sourcePath, baseDir);
+  const base = path.resolve(baseDir ?? process.cwd());
+  const stored: Lockfile = { ...lock, sourcePath: lockfileSourceKey(lock.sourcePath, base) };
+  const lockPath = lockfilePathFor(stored.sourcePath, base);
   await fsp.mkdir(path.dirname(lockPath), { recursive: true });
   const tmp = `${lockPath}.${process.pid}.tmp`;
-  await fsp.writeFile(tmp, JSON.stringify(lock, null, 2) + "\n");
+  await fsp.writeFile(tmp, JSON.stringify(stored, null, 2) + "\n");
   await fsp.rename(tmp, lockPath);
   return lockPath;
 }
