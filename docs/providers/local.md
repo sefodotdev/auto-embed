@@ -56,12 +56,15 @@ bare `ENOENT`. The download is now serialised with a lock file in
 process initialises from the completed cache. A process that finds the model
 already cached takes no lock and makes no network request.
 
-A lock left behind by a killed process does not block later runs. A waiter
-clears a lock whose owning process has died on this machine straight away, one
-from another machine sharing the cache after two minutes without a refresh, and
-in any case after 30 minutes — so a wedged holder can never hang the CLI
-indefinitely. The cache directory holds no files you need to manage by hand;
-`rm -rf` on it only costs a re-download.
+A lease left behind by a killed process does not block later runs. Leases are
+numbered, and the holder is the highest-numbered one whose owner is still
+running, so a waiting process takes the next number and simply outranks an
+abandoned lease instead of deleting a file another process might have just
+created. A holder killed on this machine is outranked as soon as its pid is
+gone; a holder on another machine sharing the cache, after two minutes without
+a heartbeat; and any holder after 30 minutes, so a wedged download can never
+hang the CLI indefinitely. The cache directory holds no files you need to manage
+by hand; `rm -rf` on it only costs a re-download.
 
 ## Config keys
 

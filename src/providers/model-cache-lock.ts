@@ -8,18 +8,18 @@ import { log } from "../log.js";
  * Cross-process bookkeeping for the shared model cache. It lives in a hidden
  * directory beside the model directories fastembed creates:
  *
- *   <cache>/Qdrant_bge-small-en-v1.5-onnx-Q/     fastembed's weights
- *   <cache>/.locks/fast-bge-small-en-v1.5.lock   our download lock
- *   <cache>/.locks/fast-bge-small-en-v1.5.ready.json
+ *   <cache>/Qdrant_bge-small-en-v1.5-onnx-Q/            fastembed's weights
+ *   <cache>/.locks/fast-bge-small-en-v1.5.lease.1       our download lease
+ *   <cache>/.locks/fast-bge-small-en-v1.5.ready.json    the completion stamp
  */
 const BOOKKEEPING_DIR = ".locks";
 const STAMP_VERSION = 1;
 
 export interface ModelLockOptions {
-  /** How long to wait for a live holder before taking the lock over anyway. */
+  /** How long to wait for a live holder before overriding the lease anyway. */
   waitMs?: number;
   /**
-   * A lock from another host whose heartbeat stopped this long ago is treated
+   * A lease from another host whose heartbeat stopped this long ago is treated
    * as abandoned. A dead pid on this host is detected without waiting.
    */
   staleMs?: number;
@@ -52,19 +52,23 @@ const DEFAULT_WAIT_MS = 30 * 60_000;
 const DEFAULT_STALE_MS = 120_000;
 const DEFAULT_POLL_MS = 250;
 const DEFAULT_HEARTBEAT_MS = 30_000;
-/** A reclamation gate older than this was left by a reclaimer that died inside it. */
-const RECLAIM_GATE_MS = 10_000;
+/** An empty lease is mid-handshake for this long before it counts as abandoned. */
+const HANDSHAKE_MS = 5_000;
 const UNWRITABLE_CACHE_CODES = new Set(["EACCES", "EPERM", "EROFS", "ENOTDIR"]);
+
+function leasePrefix(fastembedKey: string): string {
+  return `${fastembedKey.replace(/[^a-zA-Z0-9._-]/g, "_")}.lease.`;
+}
 
 export function modelCacheBookkeepingPaths(
   cacheDir: string,
   fastembedKey: string,
-): { lockPath: string; stampPath: string } {
-  const slug = fastembedKey.replace(/[^a-zA-Z0-9._-]/g, "_");
+): { lockDir: string; leasePrefix: string; stampPath: string } {
   const dir = path.join(cacheDir, BOOKKEEPING_DIR);
   return {
-    lockPath: path.join(dir, `${slug}.lock`),
-    stampPath: path.join(dir, `${slug}.ready.json`),
+    lockDir: dir,
+    leasePrefix: leasePrefix(fastembedKey),
+    stampPath: path.join(dir, `${leasePrefix(fastembedKey)}ready.json`),
   };
 }
 
@@ -79,117 +83,89 @@ function pidAlive(pid: number): boolean {
   }
 }
 
-async function readHolder(lockPath: string): Promise<LockHolder | undefined> {
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+interface Lease {
+  epoch: number;
+  filePath: string;
+  mtimeMs: number;
+  holder?: LockHolder;
+}
+
+/**
+ * Whether a lease still belongs to a running download.
+ *
+ * On this machine the pid decides: a killed holder is abandoned the moment it
+ * is gone, and a live one is respected however its heartbeat looks. On another
+ * machine sharing the cache over NFS there is no pid to probe, so the heartbeat
+ * is all there is. An empty lease is a writer that has created its file but not
+ * yet filled it in; that is normal for a few milliseconds and abandoned after
+ * `HANDSHAKE_MS`.
+ */
+function leaseIsLive(lease: Lease, staleMs: number, now: number): boolean {
+  const age = now - lease.mtimeMs;
+  const holder = lease.holder;
+  if (!holder) return age < HANDSHAKE_MS;
+  if (holder.host === os.hostname()) return pidAlive(holder.pid);
+  return age < staleMs;
+}
+
+async function readLease(filePath: string, epoch: number): Promise<Lease | undefined> {
+  let stat;
+  let holder: LockHolder | undefined;
   try {
-    const parsed = JSON.parse(await fsp.readFile(lockPath, "utf8")) as LockHolder;
-    return parsed && typeof parsed === "object" ? parsed : undefined;
+    stat = await fsp.stat(filePath);
   } catch {
     return undefined;
   }
-}
-
-async function lockIsStale(lockPath: string, staleMs: number): Promise<boolean> {
-  let stat;
   try {
-    stat = await fsp.stat(lockPath);
+    const parsed = JSON.parse(await fsp.readFile(filePath, "utf8")) as LockHolder;
+    if (parsed && typeof parsed === "object" && typeof parsed.token === "string") holder = parsed;
   } catch {
-    return true; // gone already
+    // Empty or torn: keep mtime only, the caller decides by age.
   }
-  const holder = await readHolder(lockPath);
-  if (!holder) {
-    // A lock created but not yet written is mid-handshake, not stale; one that
-    // stayed empty past the stale window was left behind by a crash in between.
-    return Date.now() - stat.mtimeMs > staleMs;
+  return { epoch, filePath, mtimeMs: stat.mtimeMs, holder };
+}
+
+async function listLeases(dir: string, prefix: string): Promise<Lease[]> {
+  let names: string[];
+  try {
+    names = await fsp.readdir(dir);
+  } catch {
+    return [];
   }
-  // Same machine: the pid is authoritative, so a killed holder is cleared at
-  // once and a live one is left alone however old its heartbeat looks.
-  if (holder.host === os.hostname()) return !pidAlive(holder.pid);
-  // Another machine sharing the cache over NFS: no pid to probe, so go by the
-  // heartbeat.
-  return Date.now() - stat.mtimeMs > staleMs;
+  const leases: Lease[] = [];
+  for (const name of names) {
+    if (!name.startsWith(prefix)) continue;
+    const rest = name.slice(prefix.length);
+    if (!/^\d+$/.test(rest)) continue; // e.g. `<prefix>ready.json`
+    const lease = await readLease(path.join(dir, name), Number(rest));
+    if (lease) leases.push(lease);
+  }
+  return leases.sort((a, b) => a.epoch - b.epoch);
+}
+
+function leasePath(dir: string, prefix: string, epoch: number): string {
+  return path.join(dir, `${prefix}${epoch}`);
 }
 
 /**
- * Single-writer gate for lock reclamation. Reclaiming has to happen somewhere,
- * and a bare "is it stale? then delete it" is not atomic: a waiter that judged
- * the lock stale before the previous reclaimer installed a fresh one would move
- * and delete that fresh lock, putting two processes back into fastembed's
- * `.part` files together. So only the holder of `<lock>.reclaim` may inspect and
- * delete the lock, and it re-checks staleness itself while holding it.
+ * Claim `epoch` by creating its file exclusively; at most one process can win a
+ * given epoch, and a process that loses simply re-reads the directory.
  */
-async function tryClaimReclaimGate(lockPath: string, token: string): Promise<boolean> {
-  const gatePath = `${lockPath}.reclaim`;
+async function claimEpoch(dir: string, prefix: string, epoch: number, holder: LockHolder): Promise<boolean> {
+  await fsp.mkdir(dir, { recursive: true });
   let handle;
   try {
-    handle = await fsp.open(gatePath, "wx");
+    handle = await fsp.open(leasePath(dir, prefix, epoch), "wx");
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "EEXIST") return false;
-    // A reclaimer killed inside the gate would block reclamation forever. The
-    // critical section is a handful of syscalls, so an old gate is abandoned.
-    try {
-      const stat = await fsp.stat(gatePath);
-      if (Date.now() - stat.mtimeMs > RECLAIM_GATE_MS) await fsp.rm(gatePath, { force: true });
-    } catch {
-      // vanished; just retry on the next poll
-    }
-    return false;
-  }
-  try {
-    await handle.writeFile(JSON.stringify({ pid: process.pid, token }));
-  } finally {
-    await handle.close();
-  }
-  return true;
-}
-
-async function releaseReclaimGate(lockPath: string): Promise<void> {
-  await fsp.rm(`${lockPath}.reclaim`, { force: true });
-}
-
-/**
- * Take over a lock that has been judged stale. The staleness verdict is redone
- * under the gate, so a lock that was replaced between the caller's check and
- * this call is left alone. With `onlyToken`, the lock is replaced only if it is
- * still the exact one the caller saw, which is how the bounded-wait takeover
- * avoids evicting a different, healthy holder.
- */
-async function reclaimLock(
-  lockPath: string,
-  token: string,
-  opts: { staleMs: number; onlyToken?: string },
-): Promise<boolean> {
-  if (!(await tryClaimReclaimGate(lockPath, token))) return false;
-  try {
-    const holder = await readHolder(lockPath);
-    if (!holder) {
-      // Created but not yet written, or removed under us. Leave it to its owner.
-      return false;
-    }
-    if (opts.onlyToken !== undefined && holder.token !== opts.onlyToken) return false;
-    if (opts.onlyToken === undefined && !(await lockIsStale(lockPath, opts.staleMs))) return false;
-    await fsp.rm(lockPath, { force: true });
-    return true;
-  } finally {
-    await releaseReclaimGate(lockPath);
-  }
-}
-
-async function tryCreateLock(lockPath: string, token: string): Promise<boolean> {
-  await fsp.mkdir(path.dirname(lockPath), { recursive: true });
-  let handle;
-  try {
-    handle = await fsp.open(lockPath, "wx");
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "EEXIST") return false;
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "EEXIST") return false;
     throw err;
   }
   try {
-    const holder: LockHolder = {
-      pid: process.pid,
-      host: os.hostname(),
-      startedAt: new Date().toISOString(),
-      token,
-    };
     await handle.writeFile(JSON.stringify(holder));
   } finally {
     await handle.close();
@@ -197,23 +173,46 @@ async function tryCreateLock(lockPath: string, token: string): Promise<boolean> 
   return true;
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+/**
+ * Drop leases below ours that nobody is using, so the directory does not grow
+ * one file per download. A lease that is still live is never touched, even when
+ * it is outranked: only its own owner deletes it.
+ */
+async function pruneOlderLeases(
+  dir: string,
+  prefix: string,
+  epoch: number,
+  staleMs: number,
+): Promise<void> {
+  const now = Date.now();
+  for (const lease of await listLeases(dir, prefix)) {
+    if (lease.epoch >= epoch) continue;
+    if (leaseIsLive(lease, staleMs, now)) continue;
+    await fsp.rm(lease.filePath, { force: true }).catch(() => {});
+  }
 }
 
 const NO_LOCK: ModelLock = { async release() {} };
 
 /**
  * Serialise model initialisation across processes that share one cache
- * directory. fastembed writes a fixed `<file>.part` before renaming it into
- * place, so two first-use processes downloading the same model into the same
- * directory race: whichever renames first wins and the other fails with ENOENT.
+ * directory. fastembed writes a fixed `<file>.part` and renames it into place,
+ * so two first-use processes downloading the same model into the same directory
+ * race: whichever renames first wins and the other fails with ENOENT.
  *
- * The lock file is refreshed by a heartbeat while held. A waiter clears a lock
- * whose holder is a dead process on this host at once, a lock from another
- * machine sharing the cache once its heartbeat has been silent for `staleMs`,
- * and any lock still held after `waitMs` as a last resort. No holder, however
- * it died or however stuck it became, can wedge the CLI forever.
+ * The lease is a numbered file `<prefix><epoch>`, claimed with `open(…, "wx")`.
+ * The authoritative lease is the highest-numbered one whose owner is still
+ * running, so no process ever removes another's lease to make progress: a dead
+ * holder is simply outranked by the next epoch, and two waiters racing for that
+ * epoch are separated by the exclusive create. That keeps reclamation free of
+ * the check-then-delete race a "is it stale? then unlink it" scheme has.
+ *
+ * A holder heartbeats its lease while it works. A waiter takes the next epoch
+ * only when no lease above it is live, so a holder that was killed, or one on
+ * another machine whose heartbeat went quiet for `staleMs`, frees the queue
+ * without any timeout being reached. `waitMs` remains as the last resort for a
+ * holder that is alive but wedged: after that the waiter claims the next epoch
+ * anyway and says so, so no holder can hang the CLI forever.
  *
  * Returns a no-op lock when the cache directory is not writable: the model is
  * either already there (init downloads nothing) or init reports the real
@@ -224,32 +223,54 @@ export async function acquireModelCacheLock(
   fastembedKey: string,
   opts: ModelLockOptions = {},
 ): Promise<ModelLock> {
-  const { lockPath } = modelCacheBookkeepingPaths(cacheDir, fastembedKey);
+  const { lockDir, leasePrefix: prefix } = modelCacheBookkeepingPaths(cacheDir, fastembedKey);
   const waitMs = opts.waitMs ?? DEFAULT_WAIT_MS;
   const staleMs = opts.staleMs ?? DEFAULT_STALE_MS;
   const pollMs = opts.pollMs ?? DEFAULT_POLL_MS;
   const heartbeatMs = opts.heartbeatMs ?? DEFAULT_HEARTBEAT_MS;
 
-  const token = randomUUID();
+  const holder: LockHolder = {
+    pid: process.pid,
+    host: os.hostname(),
+    startedAt: new Date().toISOString(),
+    token: randomUUID(),
+  };
   const startedAt = Date.now();
-  let deadline = startedAt + waitMs;
   let announced = false;
-  let reclaimed = false;
+  let overrode = false;
+  const myPath = () => leasePath(lockDir, prefix, myEpoch);
+  let myEpoch = 0;
 
   for (;;) {
+    let leases: Lease[];
     try {
-      if (await tryCreateLock(lockPath, token)) break;
+      leases = await listLeases(lockDir, prefix);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code ?? "";
       if (!UNWRITABLE_CACHE_CODES.has(code)) throw err;
-      log.debug(`model cache ${cacheDir} is not writable (${code}); continuing without the lock`);
+      log.debug(`model cache ${cacheDir} is not readable (${code}); continuing without the lock`);
       return NO_LOCK;
     }
 
-    if (await lockIsStale(lockPath, staleMs)) {
-      if (await reclaimLock(lockPath, token, { staleMs })) reclaimed = true;
-      else await sleep(pollMs); // another waiter holds the gate or the lock moved on
-      continue; // either way, try to create it again
+    const now = Date.now();
+    const live = leases.filter((lease) => leaseIsLive(lease, staleMs, now));
+    const epoch = (leases.at(-1)?.epoch ?? 0) + 1;
+
+    if (live.length === 0) {
+      try {
+        if (await claimEpoch(lockDir, prefix, epoch, holder)) {
+          myEpoch = epoch;
+          break;
+        }
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code ?? "";
+        if (!UNWRITABLE_CACHE_CODES.has(code)) throw err;
+        log.debug(`model cache ${cacheDir} is not writable (${code}); continuing without the lock`);
+        return NO_LOCK;
+      }
+      // Lost the race for that epoch. Re-read; the winner is live in it now.
+      await sleep(pollMs);
+      continue;
     }
 
     if (!announced) {
@@ -257,25 +278,36 @@ export async function acquireModelCacheLock(
       opts.onWait?.(Date.now() - startedAt);
     }
 
-    if (Date.now() >= deadline) {
-      const holder = await readHolder(lockPath);
+    if (Date.now() >= startedAt + waitMs) {
+      const oldest = live[0]!;
       log.warn(
-        `model download lock ${lockPath} has been held for over ${Math.round(waitMs / 1000)}s ` +
-          `(pid ${holder?.pid ?? "unknown"}); taking it over`,
+        `model download lease held for over ${Math.round(waitMs / 1000)}s ` +
+          `(pid ${oldest.holder?.pid ?? "unknown"} on ${oldest.holder?.host ?? "unknown host"}); ` +
+          "overriding it",
       );
-      await reclaimLock(lockPath, token, { staleMs, onlyToken: holder?.token });
-      deadline = Date.now() + waitMs;
-      continue;
+      try {
+        if (await claimEpoch(lockDir, prefix, epoch, holder)) {
+          myEpoch = epoch;
+          overrode = true;
+          break;
+        }
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code ?? "";
+        if (!UNWRITABLE_CACHE_CODES.has(code)) throw err;
+        log.debug(`model cache ${cacheDir} is not writable (${code}); continuing without the lock`);
+        return NO_LOCK;
+      }
     }
 
     await sleep(pollMs);
   }
 
-  if (reclaimed) log.debug(`cleared a stale model lock at ${lockPath}`);
+  await pruneOlderLeases(lockDir, prefix, myEpoch, staleMs);
+  if (overrode) log.warn(`overrode the model download lease at ${myPath()}`);
 
   const heartbeat = setInterval(() => {
     const now = new Date();
-    void fsp.utimes(lockPath, now, now).catch(() => {});
+    void fsp.utimes(myPath(), now, now).catch(() => {});
   }, heartbeatMs);
   heartbeat.unref();
 
@@ -285,9 +317,11 @@ export async function acquireModelCacheLock(
       if (released) return;
       released = true;
       clearInterval(heartbeat);
-      const holder = await readHolder(lockPath);
-      if (holder && holder.token !== token) return; // taken over; not ours to delete
-      await fsp.rm(lockPath, { force: true });
+      // Only ever our own lease, and only while it is still ours: an epoch we
+      // were overridden on never carries our token any more.
+      const current = await readLease(myPath(), myEpoch).catch(() => undefined);
+      if (current?.holder && current.holder.token !== holder.token) return;
+      await fsp.rm(myPath(), { force: true }).catch(() => {});
     },
   };
 }

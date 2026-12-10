@@ -25,162 +25,188 @@ function paths() {
   return modelCacheBookkeepingPaths(cacheDir, KEY);
 }
 
-async function readLock(): Promise<{ pid: number; host: string; token: string } | undefined> {
-  try {
-    return JSON.parse(await fsp.readFile(paths().lockPath, "utf8"));
-  } catch {
-    return undefined;
-  }
+async function leaseFiles(): Promise<string[]> {
+  const names = await fsp.readdir(paths().lockDir).catch(() => [] as string[]);
+  return names.filter((name) => /\.lease\.\d+$/.test(name)).sort();
 }
 
+async function readLeases(): Promise<Array<{ epoch: number; pid: number; host: string; token: string }>> {
+  const out = [];
+  for (const name of await leaseFiles()) {
+    const epoch = Number(name.slice(name.lastIndexOf(".lease.") + ".lease.".length));
+    const raw = await fsp.readFile(path.join(paths().lockDir, name), "utf8").catch(() => "");
+    let parsed: { pid?: number; host?: string; token?: string } = {};
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      // empty lease: handshake in progress
+    }
+    out.push({ epoch, pid: parsed.pid ?? 0, host: parsed.host ?? "", token: parsed.token ?? "" });
+  }
+  return out;
+}
+
+/** Write a lease the way another process would have. */
+async function writeLease(epoch: number, holder: Record<string, unknown>): Promise<string> {
+  await fsp.mkdir(paths().lockDir, { recursive: true });
+  const file = path.join(paths().lockDir, `${paths().leasePrefix}${epoch}`);
+  await fsp.writeFile(file, JSON.stringify({ startedAt: new Date().toISOString(), ...holder }));
+  return file;
+}
+
+const DEAD_PID = 4_000_000;
+
 describe("model cache lock", () => {
-  it("creates a lock file beside the model directory and removes it on release", async () => {
+  it("claims a lease beside the model directory and removes it on release", async () => {
     const lock = await acquireModelCacheLock(cacheDir, KEY);
 
-    const holder = await readLock();
-    expect(holder?.pid).toBe(process.pid);
-    expect(holder?.host).toBe(os.hostname());
-    expect(paths().lockPath).toBe(path.join(cacheDir, ".locks", `${KEY}.lock`));
+    const leases = await readLeases();
+    expect(leases).toHaveLength(1);
+    expect(leases[0]).toMatchObject({ epoch: 1, pid: process.pid, host: os.hostname() });
 
     await lock.release();
-    await expect(fsp.stat(paths().lockPath)).rejects.toThrow(/ENOENT/);
+    expect(await leaseFiles()).toEqual([]);
   });
 
-  it("is safe to release twice and releases nothing when another process took over", async () => {
+  it("is safe to release twice", async () => {
     const lock = await acquireModelCacheLock(cacheDir, KEY);
     await lock.release();
     await lock.release();
-    await expect(fsp.stat(paths().lockPath)).rejects.toThrow(/ENOENT/);
-
-    const second = await acquireModelCacheLock(cacheDir, KEY);
-    await fsp.writeFile(paths().lockPath, JSON.stringify({ pid: process.pid, host: os.hostname(), token: "someone-else" }));
-    await second.release();
-    // A lock that changed hands is not ours to delete.
-    expect(await readLock()).toMatchObject({ token: "someone-else" });
+    expect(await leaseFiles()).toEqual([]);
   });
 
   it("serialises two writers and reports that the second had to wait", async () => {
     const first = await acquireModelCacheLock(cacheDir, KEY, { pollMs: 5 });
 
-    let secondAcquired = false;
+    let secondReportedWait = false;
+    let secondDone = false;
     const secondPromise = acquireModelCacheLock(cacheDir, KEY, {
       pollMs: 5,
       onWait: () => {
-        secondAcquired = true;
+        secondReportedWait = true;
       },
     }).then((lock) => {
-      secondAcquired = true;
+      secondDone = true;
       return lock;
     });
 
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    // Still held: the second writer is parked, not through.
-    expect(await readLock()).toMatchObject({ pid: process.pid });
-    const second = await Promise.race([
-      secondPromise,
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), 20)),
-    ]);
-    expect(second).toBeNull();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(secondDone).toBe(false);
+    // The second writer has not taken a lease of its own while it waits.
+    expect(await leaseFiles()).toEqual([`${paths().leasePrefix}1`]);
 
     await first.release();
-    const acquired = await secondPromise;
-    expect(secondAcquired).toBe(true);
-    await acquired.release();
+    const second = await secondPromise;
+    expect(secondReportedWait).toBe(true);
+    expect((await readLeases())[0]).toMatchObject({ pid: process.pid });
+    await second.release();
   });
 
-  it("clears a lock left by a killed process instead of waiting for the timeout", async () => {
-    // A pid that cannot be running: the kernel hands out pids well below this.
-    const deadPid = 4_000_000;
-    await fsp.mkdir(path.dirname(paths().lockPath), { recursive: true });
-    await fsp.writeFile(
-      paths().lockPath,
-      JSON.stringify({ pid: deadPid, host: os.hostname(), token: "dead", startedAt: new Date().toISOString() }),
-    );
+  it("outranks a lease left by a killed process without deleting it", async () => {
+    // The faster path: a dead pid is enough, no timeout needed.
+    const stalePath = await writeLease(1, { pid: DEAD_PID, host: os.hostname(), token: "dead" });
 
     const lock = await acquireModelCacheLock(cacheDir, KEY, { pollMs: 5, waitMs: 30_000 });
-    expect(await readLock()).toMatchObject({ pid: process.pid });
+
+    expect(await readLeases()).toContainEqual(expect.objectContaining({ epoch: 2, pid: process.pid }));
+    // The dead lease is cleaned up by the winner, never by a waiter.
+    await expect(fsp.stat(stalePath)).rejects.toThrow(/ENOENT/);
+    await lock.release();
+  });
+
+  it("takes over an empty lease left by a writer that died mid-handshake", async () => {
+    // A crash between creating the lease file and writing its holder leaves a
+    // zero-byte file behind. It must not wedge every later run.
+    await fsp.mkdir(paths().lockDir, { recursive: true });
+    const emptyPath = path.join(paths().lockDir, `${paths().leasePrefix}1`);
+    await fsp.writeFile(emptyPath, "");
+    const old = new Date(Date.now() - 60_000);
+    await fsp.utimes(emptyPath, old, old);
+
+    const lock = await acquireModelCacheLock(cacheDir, KEY, { pollMs: 5, waitMs: 5_000 });
+    expect(await readLeases()).toContainEqual(expect.objectContaining({ epoch: 2, pid: process.pid }));
+    await lock.release();
+  });
+
+  it("treats a just-created empty lease as a live handshake, not as abandoned", async () => {
+    await fsp.mkdir(paths().lockDir, { recursive: true });
+    await fsp.writeFile(path.join(paths().lockDir, `${paths().leasePrefix}1`), "");
+
+    let done = false;
+    const pending = acquireModelCacheLock(cacheDir, KEY, { pollMs: 5, waitMs: 60_000 }).then((lock) => {
+      done = true;
+      return lock;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    expect(done).toBe(false);
+
+    // Once the writer fills it in with a live pid, the waiter still waits.
+    await writeLease(1, { pid: process.pid, host: os.hostname(), token: "other" });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(done).toBe(false);
+
+    await fsp.rm(path.join(paths().lockDir, `${paths().leasePrefix}1`), { force: true });
+    const lock = await pending;
     await lock.release();
   });
 
   it("leaves a live local holder alone however old its heartbeat looks", async () => {
-    await fsp.mkdir(path.dirname(paths().lockPath), { recursive: true });
-    await fsp.writeFile(
-      paths().lockPath,
-      JSON.stringify({ pid: process.pid, host: os.hostname(), token: "live", startedAt: new Date().toISOString() }),
-    );
+    const livePath = await writeLease(1, { pid: process.pid, host: os.hostname(), token: "live" });
     const old = new Date(Date.now() - 10 * 60_000);
-    await fsp.utimes(paths().lockPath, old, old);
+    await fsp.utimes(livePath, old, old);
 
-    // Long enough to see the waiter park, short enough to finish the test with
-    // the bounded-wait takeover once the heartbeat window alone would have
-    // declared it stale (staleMs is 1s here).
-    const pending = acquireModelCacheLock(cacheDir, KEY, { pollMs: 5, staleMs: 1_000, waitMs: 300 });
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    expect(await readLock()).toMatchObject({ token: "live" });
+    let done = false;
+    const pending = acquireModelCacheLock(cacheDir, KEY, {
+      pollMs: 5,
+      staleMs: 1_000,
+      waitMs: 30_000,
+    }).then((lock) => {
+      done = true;
+      return lock;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    expect(done).toBe(false);
+    expect(await readLeases()).toContainEqual(expect.objectContaining({ epoch: 1, token: "live" }));
 
+    await fsp.rm(livePath, { force: true }); // the holder finishes
     const lock = await pending;
-    expect(await readLock()).not.toMatchObject({ token: "live" });
+    expect(await readLeases()).toEqual([expect.objectContaining({ pid: process.pid })]);
     await lock.release();
   });
 
-  it("takes over a lock from another host once its heartbeat goes quiet", async () => {
-    await fsp.mkdir(path.dirname(paths().lockPath), { recursive: true });
-    await fsp.writeFile(
-      paths().lockPath,
-      JSON.stringify({ pid: process.pid, host: "some-other-machine", token: "remote", startedAt: new Date().toISOString() }),
-    );
+  it("outranks a lease from another host once its heartbeat goes quiet", async () => {
+    const remotePath = await writeLease(1, { pid: process.pid, host: "some-other-machine", token: "remote" });
     const old = new Date(Date.now() - 10 * 60_000);
-    await fsp.utimes(paths().lockPath, old, old);
+    await fsp.utimes(remotePath, old, old);
 
     const lock = await acquireModelCacheLock(cacheDir, KEY, { pollMs: 5, staleMs: 1_000, waitMs: 30_000 });
-    expect(await readLock()).toMatchObject({ pid: process.pid });
-    expect(await readLock()).not.toMatchObject({ token: "remote" });
+    expect(await readLeases()).toContainEqual(expect.objectContaining({ epoch: 2, pid: process.pid }));
     await lock.release();
   });
 
-  it("does not evict a lock while another waiter holds the reclamation gate", async () => {
-    await fsp.mkdir(path.dirname(paths().lockPath), { recursive: true });
-    await fsp.writeFile(
-      paths().lockPath,
-      JSON.stringify({ pid: 4_000_000, host: os.hostname(), token: "dead", startedAt: new Date().toISOString() }),
-    );
-    // Another waiter is inside the gate, about to install its own lock.
-    await fsp.writeFile(`${paths().lockPath}.reclaim`, JSON.stringify({ pid: process.pid, token: "other" }));
+  it("outranks a live lease once the bounded wait expires, and says so", async () => {
+    await writeLease(1, { pid: process.pid, host: os.hostname(), token: "stuck" });
 
-    const pending = acquireModelCacheLock(cacheDir, KEY, { pollMs: 5, waitMs: 60_000 });
-    await new Promise((resolve) => setTimeout(resolve, 150));
-    // Parked on the gate: the dead lock is still there and untouched.
-    expect(await readLock()).toMatchObject({ token: "dead" });
-
-    await fsp.rm(`${paths().lockPath}.reclaim`, { force: true });
-    const lock = await pending;
-    expect(await readLock()).toMatchObject({ pid: process.pid });
+    const lock = await acquireModelCacheLock(cacheDir, KEY, { pollMs: 5, waitMs: 30 });
+    const leases = await readLeases();
+    expect(leases.at(-1)).toMatchObject({ epoch: 2, pid: process.pid });
+    // The stuck holder's lease is left in place: only its owner may remove it.
+    expect(leases[0]).toMatchObject({ epoch: 1, token: "stuck" });
     await lock.release();
   });
 
-  it("clears a reclamation gate abandoned by a reclaimer that died inside it", async () => {
-    await fsp.mkdir(path.dirname(paths().lockPath), { recursive: true });
-    await fsp.writeFile(
-      paths().lockPath,
-      JSON.stringify({ pid: 4_000_000, host: os.hostname(), token: "dead", startedAt: new Date().toISOString() }),
-    );
-    const gate = `${paths().lockPath}.reclaim`;
-    await fsp.writeFile(gate, JSON.stringify({ pid: 4_000_000, token: "dead-reclaimer" }));
-    const old = new Date(Date.now() - 60 * 60_000);
-    await fsp.utimes(gate, old, old);
-
-    const lock = await acquireModelCacheLock(cacheDir, KEY, { pollMs: 5, waitMs: 5_000 });
-    expect(await readLock()).toMatchObject({ pid: process.pid });
-    await expect(fsp.stat(gate)).rejects.toThrow(/ENOENT/);
+  it("refreshes its lease while held so waiters on other hosts do not outrank it", async () => {
+    const lock = await acquireModelCacheLock(cacheDir, KEY, { heartbeatMs: 10 });
+    const myPath = path.join(paths().lockDir, `${paths().leasePrefix}1`);
+    const before = (await fsp.stat(myPath)).mtimeMs;
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    const after = (await fsp.stat(myPath)).mtimeMs;
+    expect(after).toBeGreaterThan(before);
     await lock.release();
   });
 
-  it("never lets two waiters through when several observe the same dead lock at once", async () => {
-    await fsp.mkdir(path.dirname(paths().lockPath), { recursive: true });
-    await fsp.writeFile(
-      paths().lockPath,
-      JSON.stringify({ pid: 4_000_000, host: os.hostname(), token: "dead", startedAt: new Date().toISOString() }),
-    );
+  it("never lets two waiters through when several race for a dead lock at once", async () => {
+    await writeLease(1, { pid: DEAD_PID, host: os.hostname(), token: "dead" });
 
     let holders = 0;
     let peak = 0;
@@ -196,27 +222,30 @@ describe("model cache lock", () => {
 
     await Promise.all(tasks);
     expect(peak).toBe(1);
-    await expect(fsp.stat(paths().lockPath)).rejects.toThrow(/ENOENT/);
+    expect(await leaseFiles()).toEqual([]);
   });
 
-  it("takes over a live lock once the bounded wait expires", async () => {
-    await fsp.mkdir(path.dirname(paths().lockPath), { recursive: true });
-    await fsp.writeFile(
-      paths().lockPath,
-      JSON.stringify({ pid: process.pid, host: os.hostname(), token: "stuck", startedAt: new Date().toISOString() }),
+  it("keeps a waiter from deleting a lease that replaced the one it saw", async () => {
+    // The regression this guards: a waiter that judged lease 1 stale must not
+    // remove the fresh lease 2 another winner installs in the meantime.
+    await writeLease(1, { pid: DEAD_PID, host: os.hostname(), token: "dead" });
+    const freshPath = await writeLease(
+      2,
+      { pid: process.pid, host: os.hostname(), token: "fresh" },
     );
 
-    const lock = await acquireModelCacheLock(cacheDir, KEY, { pollMs: 5, waitMs: 30 });
-    expect(await readLock()).not.toMatchObject({ token: "stuck" });
-    await lock.release();
-  });
+    let done = false;
+    const pending = acquireModelCacheLock(cacheDir, KEY, { pollMs: 5, waitMs: 60_000 }).then((lock) => {
+      done = true;
+      return lock;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(done).toBe(false);
+    expect(await readLeases()).toContainEqual(expect.objectContaining({ epoch: 2, token: "fresh" }));
+    await expect(fsp.stat(freshPath)).resolves.toBeDefined();
 
-  it("refreshes the lock while it is held so waiters do not treat it as abandoned", async () => {
-    const lock = await acquireModelCacheLock(cacheDir, KEY, { heartbeatMs: 10 });
-    const before = (await fsp.stat(paths().lockPath)).mtimeMs;
-    await new Promise((resolve) => setTimeout(resolve, 40));
-    const after = (await fsp.stat(paths().lockPath)).mtimeMs;
-    expect(after).toBeGreaterThan(before);
+    await fsp.rm(freshPath, { force: true });
+    const lock = await pending;
     await lock.release();
   });
 });
@@ -268,7 +297,7 @@ describe("model cache readiness stamp", () => {
     await recordModelCacheReady(cacheDir, KEY, "BAAI/bge-small-en-v1.5");
 
     await fsp.rm(path.join(cacheDir, modelDir, "model_optimized.onnx.part"));
-    await fsp.rm(paths().lockPath, { force: true });
+    await fsp.rm(path.join(paths().lockDir, `${paths().leasePrefix}1`), { force: true });
     expect(await isModelCacheReady(cacheDir, KEY)).toBe(true);
   });
 
