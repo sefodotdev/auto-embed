@@ -287,23 +287,12 @@ export async function acquireModelCacheLock(
     const epoch = (leases.at(-1)?.epoch ?? 0) + 1;
 
     if (live.length === 0) {
+      const claim = async (): Promise<boolean> => claimEpoch(lockDir, prefix, epoch, holder);
       try {
-        if (await claimEpoch(lockDir, prefix, epoch, holder)) {
-          // Winning the exclusive create only proves nobody else picked this
-          // number. The directory can change between our listing and the
-          // create, so re-read before trusting it: if another live lease is
-          // present we did not outrank anyone and must give the epoch back,
-          // otherwise two processes can initialise at once.
-          const others = (await listLeases(lockDir, prefix)).filter(
-            (lease) => lease.epoch !== epoch && leaseIsLive(lease, staleMs, Date.now()),
-          );
-          if (others.length > 0) {
-            await fsp.rm(leasePath(lockDir, prefix, epoch), { force: true }).catch(() => {});
-            await sleep(pollMs);
-            continue;
-          }
-          myEpoch = epoch;
-          break;
+        if (!(await claim())) {
+          // Lost the race for that epoch: re-read, the winner is live in it now.
+          await sleep(pollMs);
+          continue;
         }
       } catch (err) {
         const code = (err as NodeJS.ErrnoException).code ?? "";
@@ -311,9 +300,32 @@ export async function acquireModelCacheLock(
         log.debug(`model cache ${cacheDir} is not writable (${code}); continuing without the lock`);
         return NO_LOCK;
       }
-      // Lost the race for that epoch. Re-read; the winner is live in it now.
-      await sleep(pollMs);
-      continue;
+
+      // From here the epoch file is ours. Winning the exclusive create only
+      // proves nobody else picked this number; the directory can change
+      // between our listing and the create, so re-read before trusting it and
+      // give the epoch back if another live lease is present. Every failure
+      // below must drop the file we just made: it carries our own live pid, so
+      // a stranded lease would block this process and every other for waitMs.
+      let others: Lease[];
+      try {
+        others = (await listLeases(lockDir, prefix)).filter(
+          (lease) => lease.epoch !== epoch && leaseIsLive(lease, staleMs, Date.now()),
+        );
+      } catch (err) {
+        await fsp.rm(leasePath(lockDir, prefix, epoch), { force: true }).catch(() => {});
+        const code = (err as NodeJS.ErrnoException).code ?? "";
+        if (!UNWRITABLE_CACHE_CODES.has(code)) throw err;
+        log.debug(`model cache ${cacheDir} is not readable (${code}); continuing without the lock`);
+        return NO_LOCK;
+      }
+      if (others.length > 0) {
+        await fsp.rm(leasePath(lockDir, prefix, epoch), { force: true }).catch(() => {});
+        await sleep(pollMs);
+        continue;
+      }
+      myEpoch = epoch;
+      break;
     }
 
     if (!announced) {

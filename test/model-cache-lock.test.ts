@@ -297,6 +297,29 @@ describe("model cache lock", () => {
     expect(await readLeases()).toEqual([expect.objectContaining({ epoch: 1, token: "live" })]);
   });
 
+  it("does not strand the lease it just claimed when the re-read fails", async () => {
+    // The claim creates <lease.N> carrying our own pid, which stays live for as
+    // long as this process runs. If the post-claim re-read throws without
+    // cleaning up, every later attempt in this process waits the full waitMs.
+    const realReaddir = fsp.readdir;
+    let calls = 0;
+    const spy = vi.spyOn(fsp, "readdir").mockImplementation(async (...args: any[]) => {
+      if (String(args[0]).includes(".locks")) {
+        calls += 1;
+        if (calls === 2) throw Object.assign(new Error("EIO"), { code: "EIO" });
+      }
+      return (realReaddir as any)(...args);
+    });
+    try {
+      await expect(
+        acquireModelCacheLock(cacheDir, KEY, { pollMs: 5, waitMs: 1_000 }),
+      ).rejects.toMatchObject({ code: "EIO" });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await leaseFiles()).toEqual([]);
+  });
+
   it("still takes the lock when the lease directory does not exist yet", async () => {
     await fsp.rm(paths().lockDir, { recursive: true, force: true });
     const lock = await acquireModelCacheLock(cacheDir, KEY, { pollMs: 5, waitMs: 5_000 });
