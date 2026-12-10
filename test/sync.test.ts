@@ -38,11 +38,16 @@ beforeEach(async () => {
   tmp = await fsp.realpath(await fsp.mkdtemp(path.join(os.tmpdir(), "auto-embed-sync-")));
   cwd = process.cwd();
   process.chdir(tmp);
+  // A test that only needs call counts can rely on this default pair; one that
+  // inspects stored rows installs its own.
+  installFakes();
 });
 
 afterEach(async () => {
   process.chdir(cwd);
   await fsp.rm(tmp, { recursive: true, force: true });
+  fake.db = null;
+  fake.provider = null;
 });
 
 const MODEL = "text-embedding-3-small";
