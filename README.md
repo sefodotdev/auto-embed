@@ -368,16 +368,18 @@ Measured on this tree, with the command that produced each number:
 | Metric | Measured | Command |
 |---|---|---|
 | Tests | 377 passing across 25 files | `npm test` |
-| npm archive | 197 KB packed, 831 KB unpacked | `node test/release-check.mjs` |
-| Cold start | median 189 ms, range 130–418 ms, over 22 runs at load average 1–9; each run prints the max of its own three `--help` starts, against a 500 ms budget | `for i in $(seq 22); do node test/release-check.mjs; done` |
+| npm archive | ≈197 KB packed, ≈832 KB unpacked | `node test/release-check.mjs` |
+| Cold start | median 187 ms, range 130–418 ms, over 30 runs at load average 1–9; each run prints the max of its own three `--help` starts, against a 500 ms budget | `for i in $(seq 30); do node test/release-check.mjs; done` |
 
 Two caveats on those rows. The archive contains this README, so its byte count
 moves by a few hundred bytes with every edit here (`release-check` prints it to
-the byte); the rounded figures are the stable ones. Cold start is dominated by process start and machine load rather than
-by the package: the same gate has printed 117 ms on an idle machine and 490 ms on a
-busy one, so the 500 ms assertion in the gate is the claim worth trusting, not any
-single sample. The gate prints one max-of-three per invocation; the median and
-range above come from running it 19 times.
+the byte); the rounded figures are the stable ones. Cold start is dominated by
+process start and machine load rather than by the package: beyond the 30 runs above,
+other runs of the same gate have been as low as 117 ms on an idle machine and as
+high as 490 ms under heavy load. The gate prints one max-of-three per invocation;
+the row's median and range come from running it 30 times, which is why they are
+reported as a spread. The 500 ms assertion in the gate is the claim worth trusting,
+not any single sample.
 
 ### Product boundary
 
