@@ -30,7 +30,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   superseded are no longer deleted on a server this run cannot prove it wrote to.
 - A run that dies after refreshing metadata in place no longer leaves the payload
   it wrote unrecorded: the intent is written before the refresh, the up-to-date
-  check refuses while it is set, and the next run re-applies it.
+  check refuses while it is set, and the next run repairs the row by replacing it.
+  Replacing rather than re-merging is what removes a metadata key the abandoned
+  run added: Chroma, Qdrant and Pinecone merge payload keys on update.
 - A downgrade from a lockfile carrying a replacement intent no longer loses that
   intent: a build that does not understand the version refuses (exit `5`) rather
   than rewriting the file without it.

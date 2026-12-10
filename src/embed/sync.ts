@@ -5,6 +5,7 @@ import { countTokensSync, primeTokenizer } from "../chunker/tokens.js";
 import { Config } from "../config/index.js";
 import { EmbeddingProviderName, MODEL_DIMENSIONS, VectorDbName } from "../config/schema.js";
 import { AutoEmbedError, ExitCode } from "../errors.js";
+import { log } from "../log.js";
 import {
   hashFile,
   lockfilePathFor,
@@ -200,6 +201,13 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
     else report.usdSaved = (report.usdSaved ?? 0) + usd;
   };
 
+  // Destination fingerprint for the dry run's previews, resolved once. A preview
+  // may not need a database at all (a source with no lockfile is an add), and a
+  // dry run is documented to work without touching one, so an adapter that
+  // cannot be constructed — no API key, no connection URL — leaves the identity
+  // unknown instead of failing the report: the real run decides then.
+  const previewTarget = input.dryRun ? await previewDestination(input) : undefined;
+
   // Chunk ids a dry run's preview produced, which is what its manifest would
   // claim if it were written.
   const previewedIds = new Map<string, string[]>();
@@ -211,9 +219,7 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
         sourcePath,
         known,
         resolved: input.resolved,
-        config: input.config,
-        env: input.env,
-        local: input.local,
+        target: previewTarget,
         baseDir,
         force: input.force,
       });
@@ -494,6 +500,29 @@ function staleVectorIds(
 }
 
 /**
+ * The destination fingerprint a dry run compares its lockfiles against. A dry
+ * run must not require a database that it does not write to, so an adapter that
+ * cannot be constructed (no API key, no URL) leaves the identity unknown and the
+ * preview predicts what it can — the real run is authoritative.
+ */
+async function previewDestination(input: SyncInput): Promise<string | undefined> {
+  try {
+    const db = await resolveVectorDb({
+      db: input.resolved.db,
+      config: input.config,
+      env: input.env ?? process.env,
+      local: input.local,
+    });
+    return targetFingerprint(db);
+  } catch (err) {
+    log.debug(
+      `dry run: cannot fingerprint the ${input.resolved.db} destination (${(err as Error).message}); predicting without it`,
+    );
+    return undefined;
+  }
+}
+
+/**
  * Dry run: chunk and hash exactly as a real run would, then predict the same
  * classification — including the integrity refusals `runPipeline` would raise —
  * without touching a provider, a vector DB, or the manifest.
@@ -509,13 +538,12 @@ async function previewSource(args: {
   sourcePath: string;
   known: Map<string, ManifestSource>;
   resolved: SyncInput["resolved"];
-  config: Config;
-  env?: NodeJS.ProcessEnv;
-  local?: boolean;
+  /** From `previewDestination`; undefined when the adapter could not be built. */
+  target?: string;
   baseDir: string;
   force?: boolean;
 }): Promise<{ result: SyncSourceResult; chunkIds: string[] }> {
-  const { file, plan, sourcePath, known, resolved, config, env, local, baseDir, force } = args;
+  const { file, plan, sourcePath, known, resolved, target, baseDir, force } = args;
   await primeTokenizer();
   const source = await parseSource(file);
   const ids: string[] = [];
@@ -536,24 +564,28 @@ async function previewSource(args: {
   const previous = lock ?? legacyLock;
   // The real run resolves its adapter before reading the lockfile, because the
   // destination's fingerprint is part of what makes a lockfile describe this
-  // run's target. Constructing it here touches nothing, and it is what lets the
-  // preview report a repointed server as `updated` instead of `unchanged`.
-  const db = await resolveVectorDb({
-    db: resolved.db,
-    config,
-    env: env ?? process.env,
-    local,
-  });
-  const target = targetFingerprint(db);
+  // run's target. An unknown fingerprint (the adapter could not be built) cannot
+  // make a lockfile look retargeted; every other mismatch can.
+  const targetMoved = target !== undefined && previous?.target !== target;
   const retarget = Boolean(
     previous &&
       (previous.collection !== plan.collection ||
         previous.vectorDb !== resolved.db ||
-        previous.target !== target),
+        targetMoved),
   );
   const forced = Boolean(force || retarget);
 
-  if (previous && !forced) {
+  // The real run reaches `lockfileIntegrityCheck` whenever it is not forced, and
+  // `ingestSource` only forces on a collection or DB mismatch — not on a moved
+  // destination. Skipping the check here for a moved destination would let the
+  // preview report `updated` where the real run exits 5.
+  const integrityApplies = Boolean(
+    previous &&
+      !force &&
+      previous.collection === plan.collection &&
+      previous.vectorDb === resolved.db,
+  );
+  if (previous && integrityApplies) {
     const dim = MODEL_DIMENSIONS[plan.embeddingModel] ?? previous.dimensions;
     const issue = lockfileIntegrityCheck(previous, resolved, plan, dim);
     if (issue) {

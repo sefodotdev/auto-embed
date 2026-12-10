@@ -26,6 +26,13 @@ describe("targetIdentity", () => {
     expect(a).toBe(`file:${path.resolve("./chroma-a")}`);
   });
 
+  it("treats a scheme-default qdrant port as the client's own default", () => {
+    // The SDK falls back to 6333 for both schemes, so these reach one server.
+    expect(createQdrantAdapter({ url: "https://q.example" }).targetIdentity?.()).toBe(
+      createQdrantAdapter({ url: "https://q.example:6333" }).targetIdentity?.(),
+    );
+  });
+
   it("keeps qdrant's api key out of the identity", () => {
     const db = createQdrantAdapter({ url: "https://qdrant.example.com:6333", apiKey: "secret-key" });
     const identity = db.targetIdentity?.();
@@ -39,6 +46,19 @@ describe("targetIdentity", () => {
     expect(identity).toBe("postgres://db.internal:5432/vectors");
     expect(identity).not.toContain("hunter2");
     expect(identity).not.toContain("ada");
+  });
+
+  it("folds pgvector's query-based addressing into the identity", () => {
+    // `pg` honours `?host=` over the authority, so these are different servers.
+    expect(
+      createPgvectorAdapter({ url: "postgres://db/vectors?host=other" }).targetIdentity?.(),
+    ).not.toBe(createPgvectorAdapter({ url: "postgres://db/vectors" }).targetIdentity?.());
+    // A query password is a credential and never appears.
+    const withPassword = createPgvectorAdapter({
+      url: "postgres://db/vectors?host=other&password=hunter2",
+    }).targetIdentity?.();
+    expect(withPassword).toContain("host=other");
+    expect(withPassword).not.toContain("hunter2");
   });
 
   it("tells two pgvector databases apart", () => {

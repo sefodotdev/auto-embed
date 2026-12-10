@@ -1401,6 +1401,38 @@ describe("runPipeline", () => {
     await fsp.writeFile(file, "interrupt test");
     const { runPipeline, provider, db } = await setupPipelineWithFakes();
     const controller = new AbortController();
+    // The signal lands while the first batch is with the provider, so the run
+    // stops after the database is open — the state a real Ctrl-C leaves.
+    provider.embed.mockImplementationOnce(async (texts: string[]) => {
+      controller.abort();
+      return {
+        vectors: texts.map(() => [0.1, 0.1, 0.1, 0.1]),
+        usage: { promptTokens: 0, totalTokens: 0 },
+      };
+    });
+
+    await expect(
+      runPipeline({
+        file,
+        config: {},
+        env: {},
+        resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+        signal: controller.signal,
+      }),
+    ).rejects.toThrow(/interrupted/i);
+    expect(db.upsert).not.toHaveBeenCalled();
+    expect(db.close).toHaveBeenCalledTimes(1);
+    expect(await fsp.readdir(path.join(tmp, ".auto-embed", "jobs"))).toHaveLength(1);
+    expect(await readLockfile(file)).toBeNull();
+    // The lease is released on the way out, so the next run is not blocked.
+    expect((await fsp.readdir(path.join(tmp, ".auto-embed"))).filter((n) => n.includes(".run.lock"))).toEqual([]);
+  });
+
+  it("stops before opening a database when the signal is already aborted", async () => {
+    const file = path.join(tmp, "interrupt-early.txt");
+    await fsp.writeFile(file, "interrupt test");
+    const { runPipeline, provider, db } = await setupPipelineWithFakes();
+    const controller = new AbortController();
     controller.abort();
 
     await expect(
@@ -1413,9 +1445,8 @@ describe("runPipeline", () => {
       }),
     ).rejects.toThrow(/interrupted/i);
     expect(provider.embed).not.toHaveBeenCalled();
-    expect(db.upsert).not.toHaveBeenCalled();
-    expect(db.close).toHaveBeenCalledTimes(1);
-    expect(await fsp.readdir(path.join(tmp, ".auto-embed", "jobs"))).toHaveLength(1);
+    expect(db.ensureCollection).not.toHaveBeenCalled();
+    expect(db.close).not.toHaveBeenCalled();
   });
 
   it("closes the DB and keeps resumable state after a provider failure", async () => {
@@ -1611,7 +1642,7 @@ describe("runPipeline", () => {
   });
 
   describe("durable refresh intent (SEF-17)", () => {
-    it("re-applies a refresh an interrupted run left pending", async () => {
+    it("replaces a row an interrupted refresh left inconsistent", async () => {
       const file = path.join(tmp, "refresh.md");
       await fsp.writeFile(file, "# Guide\n\nKubernetes schedules containers in a cluster.\n");
       let lock: Lockfile | null = null;
@@ -1627,15 +1658,17 @@ describe("runPipeline", () => {
       }
       const [id] = lock!.chunks.map((c) => c.id);
       const lockedMeta = lock!.chunks[0]!.meta;
-      // The run refreshed the row in place, then died before its final write: the
-      // collection holds the new payload, the lockfile the old one, and the only
-      // evidence is the intent. The source is then restored, so plan metadata and
-      // lockfile agree exactly.
-      const stored = new Map([[id!, { ...lockedMeta, chunkIndex: 999 }]]);
+      // The run refreshed the row in place with a plan that added a key, then died
+      // before its final write. The lockfile records the old payload (no `owner`)
+      // and the only evidence of the write is the intent. Restoring the old plan
+      // makes plan metadata and lockfile agree exactly — which is why the intent
+      // has to be acted on, and why a merge cannot repair it: `owner` is in the
+      // collection and in neither the plan nor the lockfile.
+      const stored = new Map([[id!, { ...lockedMeta, owner: "bob" }]]);
       await writeLockfile({ ...lock!, pendingRefresh: [id!] });
 
       vi.resetModules();
-      const { runPipeline, provider, db } = await setupPipelineWithFakes(4, { stored });
+      const { runPipeline, db } = await setupPipelineWithFakes(4, { stored });
       const r = await runPipeline({
         file,
         config: {},
@@ -1643,12 +1676,60 @@ describe("runPipeline", () => {
         resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
       });
 
-      // Not "up to date": the abandoned refresh is carried out, not blessed.
+      // Not "up to date": the abandoned refresh is repaired, not blessed, and it
+      // is repaired by replacing the row so no merged-in key survives.
       expect(r.kind).toBe("embedded");
-      expect(provider.embed).not.toHaveBeenCalled();
-      expect(db.metadataUpdates.flatMap((u) => u.rows.map((row) => row.id))).toContain(id);
-      expect(db.stored.get(id!)!.chunkIndex).toBe(lockedMeta.chunkIndex);
+      expect(db.writes.filter((w) => w.ids.includes(id!)).map((w) => w.op)).toEqual([
+        "delete",
+        "upsert",
+      ]);
+      expect(db.stored.get(id!)).not.toHaveProperty("owner");
       expect((await readLockfile(file))!.pendingRefresh).toEqual([]);
+    });
+
+    it("carries a refresh intent this run does not queue", async () => {
+      const file = path.join(tmp, "carry.md");
+      const doc = (body: string) =>
+        `# Guide\n\n## A\n\nKubernetes schedules containers in a cluster.\n\n## B\n\n${body}\n`;
+      await fsp.writeFile(file, doc("Postgres stores rows in tables."));
+      let lock: Lockfile | null = null;
+      {
+        const { runPipeline } = await setupPipelineWithFakes();
+        await runPipeline({
+          file,
+          config: {},
+          env: {},
+          resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+        });
+        lock = await readLockfile(file);
+      }
+      const ids = lock!.chunks.map((c) => c.id);
+      expect(ids).toHaveLength(2);
+      const [first, second] = ids as [string, string];
+      // An interrupted run owes a refresh for the second chunk, which this run's
+      // plan no longer produces — so this run queues no refresh of its own. The
+      // interim write must not drop an intent it did not resolve.
+      await writeLockfile({ ...lock!, pendingRefresh: [second] });
+
+      vi.resetModules();
+      const { runPipeline, db } = await setupPipelineWithFakes();
+      // This run queues a refresh of its own (A gained a metadata key) and then
+      // fails, leaving only the interim write behind.
+      db.updateMetadata!.mockRejectedValueOnce(new Error("db rejected the refresh"));
+      await expect(
+        runPipeline({
+          file,
+          config: {},
+          env: {},
+          resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+          overrides: { metadata: { owner: "bob" } },
+        }),
+      ).rejects.toThrow(/db rejected the refresh/);
+
+      const during = await readLockfile(file);
+      // Both intents survive: the one this run carried out and failed on, and the
+      // one it never queued because its chunk is no longer in the plan.
+      expect(during!.pendingRefresh).toEqual(expect.arrayContaining([first, second]));
     });
 
     it("writes the refresh intent before the metadata write", async () => {

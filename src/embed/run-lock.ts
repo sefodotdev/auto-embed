@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { AutoEmbedError, ExitCode } from "../errors.js";
+import { AutoEmbedError, ExitCode, interruptedError } from "../errors.js";
 import { runLockPathFor } from "../lockfile.js";
 import { log } from "../log.js";
 
@@ -55,6 +55,12 @@ export interface RunLockOptions {
   waitMs?: number;
   pollMs?: number;
   onWait?: (waitedMs: number) => void;
+  /**
+   * Aborting stops the wait, so Ctrl-C behind another run's lease exits at once
+   * instead of after `waitMs`. Checked before each claim, so a signal that lands
+   * between polls is still honoured before this run takes the lease.
+   */
+  signal?: AbortSignal;
 }
 
 export interface RunLock {
@@ -87,8 +93,17 @@ function pidAlive(pid: number): boolean {
   }
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) return new Promise((resolve) => setTimeout(resolve, ms));
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal.addEventListener("abort", done, { once: true });
+  });
 }
 
 function isMissing(err: unknown): boolean {
@@ -213,6 +228,7 @@ export async function acquireRunLock(
   let epoch = 0;
 
   for (;;) {
+    if (opts.signal?.aborted) throw interruptedError();
     const leases = await listLeases(dir, prefix);
     const live = leases.filter((lease) => leaseIsLive(lease, Date.now()));
     const next = (leases.at(-1)?.epoch ?? 0) + 1;
@@ -221,7 +237,7 @@ export async function acquireRunLock(
     if (live.length === 0) {
       if (!(await claim(dir, mine, holder))) {
         // Lost the race for that number; re-read, the winner is there now.
-        await sleep(pollMs);
+        await sleep(pollMs, opts.signal);
         continue;
       }
       // Winning the exclusive create only proves nobody picked this number: the
@@ -236,7 +252,7 @@ export async function acquireRunLock(
       );
       if (!ours || others.length > 0) {
         await removeOwnLease(mine, holder);
-        await sleep(pollMs);
+        await sleep(pollMs, opts.signal);
         continue;
       }
       epoch = next;
@@ -262,7 +278,7 @@ export async function acquireRunLock(
         `Wait for it to finish and re-run. If it crashed, the lease at ${path.basename(live[0]!.filePath)} is reclaimed automatically once its holder is gone.`,
       );
     }
-    await sleep(pollMs);
+    await sleep(pollMs, opts.signal);
   }
 }
 

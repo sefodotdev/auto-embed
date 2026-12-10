@@ -65,6 +65,8 @@ interface FakeDb {
   scan: ReturnType<typeof vi.fn>;
   deleteNativeIds: ReturnType<typeof vi.fn>;
   close: ReturnType<typeof vi.fn>;
+  /** The destination the adapter reports; absent means it reports none. */
+  targetIdentity?: () => string;
 }
 
 function installFakes(
@@ -648,6 +650,56 @@ describe("runSync", () => {
     expect(isAutoEmbedError(error)).toBe(true);
     expect(error.exitCode).toBe(5);
     expect(error.message).toMatch(/dimensions changed/);
+  });
+
+  it("still predicts the integrity refusal when only the destination moved", async () => {
+    await writeSource("a.md", "# A\n\nalpha body text.\n");
+    await runSync(syncInput(["a.md"]));
+
+    // The server is repointed *and* the model changes. The real run is not
+    // forced (its retarget covers collection and DB only), so its integrity
+    // check still refuses; the preview must not turn that into "updated".
+    const { db, provider } = installFakes();
+    db.targetIdentity = () => "http://another-server:8000";
+    const error = await runSync(
+      syncInput(["a.md"], {
+        dryRun: true,
+        files: [
+          {
+            file: "a.md",
+            plan: heuristicPlan({
+              sourcePath: "a.md",
+              embeddingModel: "text-embedding-3-large",
+              db: "chroma",
+              overrides: { collection: COLLECTION, chunkSize: 64, overlap: 0 },
+            }),
+          },
+        ],
+      }),
+    ).catch((err) => err);
+
+    expect(isAutoEmbedError(error)).toBe(true);
+    expect(error.exitCode).toBe(5);
+    expect(error.message).toMatch(/Embedding model changed/);
+    expect(provider.embed).not.toHaveBeenCalled();
+  });
+
+  it("previews a moved destination as updated without a database to fingerprint", async () => {
+    await writeSource("a.md", "# A\n\nalpha body text.\n");
+    await runSync(syncInput(["a.md"]));
+
+    // A dry run may not have a destination to construct at all (no API key, no
+    // URL): it reports what it can instead of failing the report.
+    const { db, provider } = installFakes();
+    db.targetIdentity = () => {
+      throw new Error("no credential");
+    };
+    const report = await runSync(syncInput(["a.md"], { dryRun: true }));
+
+    expect(report.sources).toEqual([
+      expect.objectContaining({ sourcePath: "a.md", status: "unchanged" }),
+    ]);
+    expect(provider.embed).not.toHaveBeenCalled();
   });
 
   it("does not predict a refusal for a source with no lockfile", async () => {

@@ -62,7 +62,16 @@ class PgvectorAdapter implements VectorDB {
     try {
       const u = new URL(this.args.url);
       const port = u.port || "5432";
-      return `postgres://${u.hostname}:${port}${u.pathname}`;
+      // `pg` honours query parameters that redirect the connection
+      // (`?host=/var/run/postgresql`), so they are part of the destination: the
+      // same URL without them can reach another server. Only the password-like
+      // values are redacted.
+      const params = new URLSearchParams(u.search);
+      for (const key of ["password", "passfile", "sslpassword"]) {
+        if (params.has(key)) params.set(key, "***");
+      }
+      const query = params.toString();
+      return `postgres://${u.hostname}:${port}${u.pathname}${query ? `?${query}` : ""}`;
     } catch {
       // A `host=… dbname=…` DSN has no URL form: keep the addressing half and
       // drop anything that looks like a password.

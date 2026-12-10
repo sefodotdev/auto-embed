@@ -79,12 +79,15 @@ class QdrantAdapter implements VectorDB {
 
   constructor(private readonly args: QdrantArgs) {}
 
-  /** Host and port only: the api key is a credential and is never part of it. */
+  /**
+   * Host and port only: the api key is a credential and is never part of it.
+   * 6333 is the client's default for both schemes, so `https://q.example` and
+   * `https://q.example:6333` are one destination rather than two.
+   */
   targetIdentity(): string {
     try {
       const u = new URL(this.args.url);
-      const port = u.port || (u.protocol === "https:" ? "443" : "6333");
-      return `${u.protocol}//${u.hostname}:${port}`;
+      return `${u.protocol}//${u.hostname}:${u.port || "6333"}`;
     } catch {
       return this.args.url;
     }

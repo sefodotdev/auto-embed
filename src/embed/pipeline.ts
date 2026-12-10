@@ -103,6 +103,7 @@ interface PipelineChunk {
  */
 export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome> {
   const lock = await acquireRunLock(input.file, {
+    signal: input.signal,
     onWait: (waitedMs) =>
       log.info(
         pc.dim(
@@ -302,26 +303,29 @@ async function runPipelineLocked(input: PipelineInput, runLock: RunLock): Promis
   // dropped keys cannot be observed from `lockedMeta`: it would look like a plain
   // addition, and a merging adapter would keep the stale payload key forever.
   // `pending` keeps that intent across runs.
+  const newIdSet = new Set(newIds);
   const pendingFromLock = new Set(sameTarget ? previous?.pending ?? [] : []);
+  // A refresh a previous run started and never confirmed. Its stored payload is
+  // of unknown shape — it may already carry a key this plan no longer emits, and
+  // a merging update (Chroma, Qdrant, Pinecone) would keep that key forever — so
+  // recovery replaces the row (delete, then upsert) instead of merging the
+  // current metadata over it. That costs one embedding, once, for the chunks an
+  // interrupted run left behind; an ordinary refresh still runs in place.
+  const refreshFromLock = sameTarget ? previous?.pendingRefresh ?? [] : [];
+  const retiresRecoveredRefresh = (id: string): boolean =>
+    refreshFromLock.includes(id) && newIdSet.has(id);
   const retiredMeta = sameTarget
-    ? chunks.filter((c) => (lockedMeta.has(c.id) && droppedKeys(c)) || pendingFromLock.has(c.id))
+    ? chunks.filter(
+        (c) =>
+          (lockedMeta.has(c.id) && droppedKeys(c)) ||
+          pendingFromLock.has(c.id) ||
+          retiresRecoveredRefresh(c.id),
+      )
     : [];
   const retiredIds = new Set(retiredMeta.map((c) => c.id));
-  // A refresh a previous run wrote down but never confirmed is re-applied here,
-  // even when its metadata already matches the lockfile: the collection may hold
-  // that run's payload while the lockfile records the old one, and only writing
-  // it again — then clearing the intent — makes the two agree, whichever way the
-  // source is restored.
-  const newIdSet = new Set(newIds);
-  const chunkById = new Map(chunks.map((c) => [c.id, c]));
-  const refreshFromLock = sameTarget ? previous?.pendingRefresh ?? [] : [];
   const refreshQueue = new Map<string, PipelineChunk>();
   for (const chunk of staleMeta) {
     if (!retiredIds.has(chunk.id)) refreshQueue.set(chunk.id, chunk);
-  }
-  for (const id of refreshFromLock) {
-    const chunk = newIdSet.has(id) && !retiredIds.has(id) ? chunkById.get(id) : undefined;
-    if (chunk) refreshQueue.set(id, chunk);
   }
   const metaOnly = [...refreshQueue.values()];
   const metaOnlyIds = new Set(metaOnly.map((c) => c.id));
@@ -398,14 +402,18 @@ async function runPipelineLocked(input: PipelineInput, runLock: RunLock): Promis
     // it afterwards. Cleared by the final write below, which only a completed
     // run reaches.
     const refreshPending = canRefreshMetadata ? metaOnly.map((chunk) => chunk.id) : [];
-    if (lock && sameTarget && (stillPending.size > 0 || refreshPending.length > 0)) {
+    // Carried forward, not overwritten: an ID a previous run retracted and this
+    // plan no longer produces still needs its row deleted, and a refresh this run
+    // does not queue (its chunk is not in this plan) is still owed by the
+    // lockfile that names it.
+    const carriedRefresh = [...new Set([...refreshPending, ...refreshFromLock])];
+    if (lock && sameTarget && (stillPending.size > 0 || carriedRefresh.length > 0)) {
+      await runLock.assertHeld();
       await writeLockfile({
         ...lock,
         chunks: lock.chunks.filter((chunk) => !stillPending.has(chunk.id)),
-        // Carried forward, not overwritten: an ID a previous run retracted and
-        // this plan no longer produces still needs its row deleted.
         pending: [...stillPending],
-        pendingRefresh: refreshPending,
+        pendingRefresh: carriedRefresh,
       });
     }
 
@@ -430,6 +438,9 @@ async function runPipelineLocked(input: PipelineInput, runLock: RunLock): Promis
           // would keep keys this plan does not emit.
           const replace = rows.map((row) => row.id).filter((id) => retargeted || retiredIds.has(id));
           if (replace.length > 0) {
+            // A delete is the one write another run's newer lockfile cannot undo,
+            // so ownership is re-checked here and not only before publication.
+            await runLock.assertHeld();
             // A merging adapter keeps keys of a payload it overwrites, so the old
             // row has to go before the replacement lands. The lockfile already
             // stopped vouching for these IDs above, so an interrupted commit
@@ -453,6 +464,7 @@ async function runPipelineLocked(input: PipelineInput, runLock: RunLock): Promis
 
     await input.captureVectors?.(embedded);
     if (metaOnly.length > 0 && canRefreshMetadata) {
+      await runLock.assertHeld();
       await db.updateMetadata?.(
         plan.collection,
         metaOnly.map((c) => ({ id: c.id, meta: c.meta })),
@@ -483,6 +495,7 @@ async function runPipelineLocked(input: PipelineInput, runLock: RunLock): Promis
     }
     const toDelete = [...superseded, ...orphanedPending];
     if (toDelete.length > 0) {
+      await runLock.assertHeld();
       await db.deleteByIds(plan.collection, toDelete);
       // A checkpoint that still lists a deleted row would let a later run with
       // this source resume and skip it, publishing a lockfile entry for a vector
