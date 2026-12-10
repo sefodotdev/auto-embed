@@ -56,6 +56,11 @@ bare `ENOENT`. The download is now serialised with a lock file in
 process initialises from the completed cache. A process that finds the model
 already cached takes no lock and makes no network request.
 
+That fast path is guarded by a stamp naming every cached file and its size, so it
+only holds while the whole cache is still there. The stamp is written only after
+a complete scan of the cache: if a directory vanishes mid-scan, or the scan
+returns no files at all, nothing is recorded and the next run takes the lease.
+
 A lease left behind by a killed process does not block later runs. Leases are
 numbered, and the holder is the highest-numbered one whose owner is still
 running, so a waiting process takes the next number and simply outranks an

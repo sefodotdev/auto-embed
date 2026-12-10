@@ -431,34 +431,23 @@ export async function acquireModelCacheLock(
 async function listCacheFiles(cacheDir: string): Promise<Record<string, number> | undefined> {
   const files: Record<string, number> = {};
   const walk = async (dir: string): Promise<void> => {
-    let entries;
-    try {
-      entries = await fsp.readdir(dir, { withFileTypes: true });
-    } catch (err) {
-      if (isMissing(err)) return;
-      throw err;
-    }
+    const entries = await fsp.readdir(dir, { withFileTypes: true });
     for (const entry of entries) {
       if (entry.name === BOOKKEEPING_DIR) continue;
       const abs = path.join(dir, entry.name);
       if (entry.isDirectory()) {
         await walk(abs);
       } else if (entry.isFile() && !entry.name.endsWith(".part")) {
-        try {
-          files[path.relative(cacheDir, abs).split(path.sep).join("/")] = (await fsp.stat(abs)).size;
-        } catch (err) {
-          // Vanished between readdir and stat: the snapshot would under-report
-          // what is on disk, which reads back as "ready" when it is not.
-          throw err;
-        }
+        files[path.relative(cacheDir, abs).split(path.sep).join("/")] = (await fsp.stat(abs)).size;
       }
     }
   };
   try {
     await walk(cacheDir);
   } catch (err) {
-    // A partial inventory records too few files, so a later deletion of the
-    // ones it missed would still read as ready. Refuse to publish it.
+    // A directory that vanished mid-scan, or any readdir or stat failure, would
+    // record too few files, so a later deletion of the ones it missed would
+    // still read as ready. Refuse to publish the inventory.
     log.debug(`could not inventory the model cache for the readiness stamp: ${(err as Error).message}`);
     return undefined;
   }
@@ -519,7 +508,9 @@ export async function isModelCacheReady(cacheDir: string, fastembedKey: string):
     stamp.version !== STAMP_VERSION ||
     stamp.fastembedKey !== fastembedKey ||
     !stamp.files ||
-    typeof stamp.files !== "object"
+    typeof stamp.files !== "object" ||
+    // A stamp with no files would vouch for a cache whose weights may be gone.
+    Object.keys(stamp.files).length === 0
   ) {
     return false;
   }

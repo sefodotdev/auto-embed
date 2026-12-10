@@ -559,6 +559,46 @@ describe("model cache readiness stamp", () => {
     expect(await isModelCacheReady(cacheDir, KEY)).toBe(false);
   });
 
+  it("does not publish readiness when a directory vanishes mid-scan", async () => {
+    // A second model already in the shared cache keeps the inventory non-empty,
+    // so a skipped model directory would leave a stamp that vouches for files
+    // it never saw.
+    await writeModel({ "model_optimized.onnx": 16 });
+    const otherDir = path.join(cacheDir, "Qdrant_bge-base-en-v1.5-onnx-Q");
+    await fsp.mkdir(otherDir, { recursive: true });
+    await fsp.writeFile(path.join(otherDir, "model_optimized.onnx"), Buffer.alloc(48, 2));
+
+    const realReaddir = fsp.readdir;
+    const spy = vi.spyOn(fsp, "readdir").mockImplementation(async (...args: any[]) => {
+      if (String(args[0]) === path.join(cacheDir, modelDir)) {
+        throw Object.assign(new Error("gone"), { code: "ENOENT" });
+      }
+      return (realReaddir as any)(...args);
+    });
+    try {
+      await recordModelCacheReady(cacheDir, KEY, "BAAI/bge-small-en-v1.5");
+    } finally {
+      spy.mockRestore();
+    }
+    await expect(fsp.stat(paths().stampPath)).rejects.toThrow(/ENOENT/);
+    expect(await isModelCacheReady(cacheDir, KEY)).toBe(false);
+  });
+
+  it("does not treat a stamp with no files as ready", async () => {
+    await fsp.mkdir(path.dirname(paths().stampPath), { recursive: true });
+    await fsp.writeFile(
+      paths().stampPath,
+      JSON.stringify({
+        version: 1,
+        fastembedKey: KEY,
+        model: "BAAI/bge-small-en-v1.5",
+        files: {},
+        timestamp: new Date().toISOString(),
+      }),
+    );
+    expect(await isModelCacheReady(cacheDir, KEY)).toBe(false);
+  });
+
   it("does not let an unreadable bookkeeping directory reject a successful init", async () => {
     await fsp.mkdir(paths().lockDir, { recursive: true });
     await fsp.chmod(paths().lockDir, 0o000);
