@@ -55,7 +55,6 @@ try {
     "--dry-run",
     "--show-chunks",
     "--out-vectors",
-    "--yes",
   ]) {
     assert.match(help, new RegExp(flag.replace("-", "\\-")));
   }
@@ -85,7 +84,6 @@ try {
     "--concurrency",
     "1",
     "--force",
-    "--yes",
     "--verbose",
   ]);
   assert.match(globDryRun.stdout, /plan for a\.md/);

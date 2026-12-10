@@ -21,6 +21,14 @@ CHROMA_URL=https://chroma.internal:8000 \
 |---|---|---|
 | `dbs.chroma.url` | `CHROMA_URL` | http(s) URL **or** a local filesystem path (`./chroma`) |
 
+## Collection names
+
+Chroma accepts 3 to 512 characters from `[a-zA-Z0-9._-]`, starting and ending
+with an alphanumeric character, without `..` and not an IP address. A name derived
+from a filename is normalised into that shape (`h.md` becomes `h-docs`, because
+Chroma requires at least three characters); an explicit `--collection` that breaks
+the rule exits `1` with the normalised form in the hint.
+
 ## Gotchas
 
 - `--local` defaults the URL to `./chroma` and auto-spawns the Chroma server bundled in `node_modules/.bin/chroma`. The server keeps running after the CLI exits so the next run reuses it — stop it with `pkill -f "chroma run"`.

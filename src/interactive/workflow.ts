@@ -224,7 +224,10 @@ async function editSettings(prompt: PromptDriver, draft: WorkflowDraft): Promise
         placeholder: "leave blank to derive from each file",
         validate: validateOptionalCollection,
       });
-      if (collection !== CANCEL) draft.collection = collection.trim() || undefined;
+      if (collection !== CANCEL) {
+        draft.collection = collection.trim() || undefined;
+        draft.collectionExplicit = true;
+      }
     } else if (choice === "plan") {
       await choosePlanMode(prompt, draft);
     } else if (choice === "chunking") {
@@ -575,6 +578,9 @@ function toWorkflowOptions(draft: WorkflowDraft): EmbedWorkflowOptions {
     model: draft.model,
     db: draft.db,
     collection: draft.collection,
+    // A stored default must not override a loaded plan's collection; only a
+    // collection the operator typed does.
+    collectionFromDefaults: draft.collection !== undefined && !draft.collectionExplicit,
     local: draft.local || undefined,
     splitter: draft.splitter,
     chunkSize: draft.chunkSize,
@@ -589,7 +595,6 @@ function toWorkflowOptions(draft: WorkflowDraft): EmbedWorkflowOptions {
     batchSize: draft.batchSize,
     concurrency: draft.concurrency,
     force: draft.force,
-    yes: true,
   };
 }
 
@@ -602,7 +607,7 @@ export function equivalentCommand(draft: WorkflowDraft): string {
     if (draft.db && needsDatabase(draft.result)) args.push("--db", draft.db);
   }
   if (draft.model) args.push("--model", draft.model);
-  if (draft.collection) args.push("--collection", draft.collection);
+  if (draft.collection && draft.collectionExplicit) args.push("--collection", draft.collection);
   if (draft.splitter) args.push("--splitter", draft.splitter);
   if (draft.chunkSize !== undefined) args.push("--chunk-size", String(draft.chunkSize));
   if (draft.overlap !== undefined) args.push("--overlap", String(draft.overlap));
@@ -619,7 +624,6 @@ export function equivalentCommand(draft: WorkflowDraft): string {
   if (draft.batchSize !== undefined) args.push("--batch-size", String(draft.batchSize));
   if (draft.concurrency !== undefined) args.push("--concurrency", String(draft.concurrency));
   if (draft.force) args.push("--force");
-  args.push("--yes");
   return args.map(shellQuote).join(" ");
 }
 

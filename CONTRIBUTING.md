@@ -11,7 +11,7 @@ Participation in this project is governed by the [Code of Conduct](CODE_OF_CONDU
 | Type | What's most useful |
 |---|---|
 | Bug reports | A minimal input file + the exact command + the error/exit code. |
-| Feature requests | PRs are welcome. For larger or ambiguous features, open an issue first — some features are explicit non-goals (see [PRD.md](./PRD.md) § 5 & § 11). |
+| Feature requests | PRs are welcome. For larger or ambiguous features, open an issue first — some are explicit non-goals (see the Product boundary in the [README](./README.md#product-boundary)). |
 | Parser improvements | New file types, edge cases in existing parsers. Always include a tiny fixture under `test/fixtures/parsers/`. |
 | Vector-DB adapters | Adding a new vector DB is a v2 plugin shape. Open an issue first. |
 | Provider improvements | New embedding providers or batching / retry tweaks for existing ones. Include an HTTP-mocked test. |
@@ -25,7 +25,7 @@ Requirements:
 - **Bun ≥ 1.0** (used for dev scripts and tests; the published artifact is plain Node-runnable ESM)
 
 ```bash
-git clone https://github.com/seif-kh/auto-embed.git
+git clone https://github.com/sefodotdev/auto-embed.git
 cd auto-embed
 bun install
 bun run typecheck     # tsc --noEmit
@@ -45,20 +45,21 @@ node dist/index.js --version
 ```
 src/
 ├─ index.ts              CLI entry (commander wiring + top-level error handler)
-├─ commands/             init, embed, plan, config, providers
+├─ commands/             init, embed, sync, plan, config, providers
 ├─ config/               ~/.auto-embed/config.json + env-var precedence + key masking
 ├─ parsers/              md / pdf / html / docx / csv / json / txt / code → ParsedDocument
 ├─ chunker/              token-aware recursive splitter, markdown header-aware, code-aware
 ├─ plan/                 EmbedPlan zod schema, heuristic plan, optional LLM-tuned plan
 ├─ providers/            EmbeddingProvider interface + OpenAI / Google / Voyage / Cohere / fastembed
 ├─ vector-dbs/           VectorDB interface + Chroma / pgvector / Pinecone / Qdrant
-├─ embed/                batching + retry engine + pipeline orchestrator
+├─ embed/                batching + retry engine + pipeline orchestrator + sync reconciler
 ├─ lockfile.ts           .auto-embed/<hash>.lock.json read/write/diff
+├─ manifest.ts           per-collection manifest of the sources and rows sync owns
 ├─ errors.ts             AutoEmbedError + ExitCode
 └─ log.ts                single logging helper
 ```
 
-Read [PRD.md](./PRD.md) for the spec and [PLAN.md](./PLAN.md) for the milestone sequence.
+The [README](./README.md) describes the pipeline and the product boundary; [`docs/`](./docs/) has the per-provider and per-vector-DB setup notes and the [sync guide](./docs/sync.md).
 
 ## Conventions
 

@@ -48,7 +48,8 @@ export interface EmbedWorkflowOptions {
   dryRun?: boolean;
   showChunks?: boolean;
   outVectors?: string;
-  yes?: boolean;
+  /** Set when applyConfigDefaults filled --collection from stored defaults. */
+  collectionFromDefaults?: boolean;
 }
 
 export async function runEmbedWorkflow(
@@ -171,7 +172,7 @@ export function resolveDbName(
   return db;
 }
 
-async function resolvePlan(
+export async function resolvePlan(
   file: string,
   opts: EmbedWorkflowOptions,
   embeddingModel: string,
@@ -183,9 +184,13 @@ async function resolvePlan(
     // The plan describes the chunking strategy; the embedding model is
     // chosen by the runtime (--provider/--local/env/config). Override so
     // `--plan plan.json --local` works even when the plan was originally
-    // written against a different provider.
-    assertCollectionName(loaded.collection, db);
-    return { ...loaded, embeddingModel };
+    // written against a different provider. A --collection passed on the
+    // command line still wins over the saved plan; a stored default does not,
+    // since the plan is the more specific record. Either way it is validated.
+    const flagged = opts.collectionFromDefaults ? undefined : opts.collection;
+    const collection = flagged ?? loaded.collection;
+    assertCollectionName(collection, db);
+    return { ...loaded, collection, embeddingModel };
   }
   const baseOverrides = {
     splitter: opts.splitter,
@@ -488,5 +493,5 @@ function applyConfigDefaults(
   const collection =
     cfg.defaults?.collection ??
     (db === "pinecone" ? cfg.dbs?.pinecone?.indexName : undefined);
-  return collection ? { ...opts, collection } : opts;
+  return collection ? { ...opts, collection, collectionFromDefaults: true } : opts;
 }

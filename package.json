@@ -9,12 +9,12 @@
   "main": "./dist/index.js",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/seifkhaled123/auto-embed.git"
+    "url": "git+https://github.com/sefodotdev/auto-embed.git"
   },
   "bugs": {
-    "url": "https://github.com/seifkhaled123/auto-embed/issues"
+    "url": "https://github.com/sefodotdev/auto-embed/issues"
   },
-  "homepage": "https://github.com/seifkhaled123/auto-embed#readme",
+  "homepage": "https://github.com/sefodotdev/auto-embed#readme",
   "publishConfig": {
     "access": "public"
   },

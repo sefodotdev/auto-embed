@@ -22,6 +22,12 @@ npx @seifkhaled/auto-embed embed ./docs/handbook.md --db qdrant --collection han
 | `dbs.qdrant.url` | `QDRANT_URL` | defaults to `http://localhost:6333` |
 | `apiKeys.qdrant` | `QDRANT_API_KEY` | optional; omit for unauthenticated local |
 
+## Collection names
+
+Qdrant accepts 1 to 255 characters without `<`, `>`, `:`, `"`, `/`, `\`, `|`, `?`,
+`*` or NUL, and not `.` or `..`. A derived name is normalised into that shape; an
+explicit `--collection` that breaks the rule exits `1` before any embedding call.
+
 ## Collection lifecycle
 
 On the first run, if the collection doesn't exist, the adapter creates it with:

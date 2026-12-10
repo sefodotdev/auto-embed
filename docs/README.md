@@ -21,6 +21,5 @@ Run `auto-embed` for the persistent guided interface. Its home screen exposes ea
 
 ## Reference
 
-- The README has the full flag list and exit-code taxonomy.
-- The PRD ([`PRD.md`](../PRD.md)) is the canonical product spec.
-- The implementation plan ([`PLAN.md`](../PLAN.md)) is the canonical milestone plan and architectural map.
+- The README has the full flag list, collection-name rules and exit-code taxonomy.
+- [Sync](./sync.md) — the collection manifest, prune semantics, renames, model changes, and the failures it refuses.

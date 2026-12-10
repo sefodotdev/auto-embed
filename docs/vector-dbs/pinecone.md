@@ -14,6 +14,13 @@ npx @seifkhaled/auto-embed embed ./docs/handbook.md --db pinecone --collection h
 | `apiKeys.pinecone` | `PINECONE_API_KEY` | required |
 | `dbs.pinecone.indexName` | — | optional default; `--collection` overrides per-run |
 
+## Index names
+
+Pinecone index names are 1 to 45 lowercase alphanumeric characters or `-`, starting
+and ending with an alphanumeric character. A derived name is normalised into that
+shape; an explicit `--collection` that breaks the rule exits `1` before any
+embedding call.
+
 ## Index lifecycle
 
 On the first run, if the index doesn't exist, the adapter creates a **serverless index** with:

@@ -2,11 +2,12 @@
 
 ## Supported versions
 
-`auto-embed` is pre-1.0. Once `1.0.0` ships, only the latest minor of the `1.x` line will receive security fixes.
+`auto-embed` is on the `1.x` line. Only the latest minor release receives security fixes.
 
 | Version | Supported |
 |---|---|
-| 0.x     | ✅ (development) |
+| 1.2.x   | Yes |
+| < 1.2   | No  |
 
 ## Reporting a vulnerability
 

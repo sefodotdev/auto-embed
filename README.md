@@ -2,19 +2,28 @@
 
 > Zero-config CLI that ingests files into vector databases for RAG projects. Parse, chunk, embed, upsert — one command.
 
-`auto-embed` is the file-side of a RAG pipeline as a single command. It parses your docs (Markdown, PDF, HTML, DOCX, CSV, JSON, code), chunks them with a token-aware splitter, calls an embedding provider, and upserts the vectors into your vector DB. Re-runs are idempotent: unchanged files cost zero API calls, edited files re-embed only what changed.
+`auto-embed` is the file side of a RAG pipeline as a single command. It parses your docs (Markdown, PDF, HTML, DOCX, CSV, JSON, code), chunks them with a token-aware splitter, calls an embedding provider, and upserts the vectors into your vector DB.
 
-- **One command, full pipeline.** Parse → chunk → embed → upsert.
+Two commands do the work. `embed` ingests files once, and re-runs are incremental: unchanged files cost zero API calls, and an edited file re-embeds only the chunks whose text or structural position changed. `sync` keeps one collection matching a folder: it ingests exactly what `embed` would for the same inputs, records every source in a manifest, and with `--prune` deletes the vectors of documents you removed.
+
+- **Reconciling sync.** `auto-embed sync ./docs --collection handbook` records every source in a per-collection manifest; `--prune` removes the vectors of documents no longer in the folder. `--dry-run` reports what would change without spending anything.
+- **Incremental per chunk, not per file.** Chunk IDs are content-addressed over the source path, a structural locator (header breadcrumb, page, JSON path, row, line) and the chunk text. Inserting a markdown section re-embeds that section, moving the checkout re-embeds nothing, renaming a file re-embeds it — and inserting a CSV row or JSONL line re-embeds the records after it, because their positions move.
 - **Zero-key prototype.** `--local` runs end-to-end with fastembed + Chroma — no API keys.
-- **Idempotent.** A `.auto-embed/` lockfile makes re-runs cheap; editing a paragraph re-embeds only the affected chunks.
-- **Reconciling sync.** `auto-embed sync` records every source in a per-collection manifest and, with `--prune`, deletes the vectors of documents you removed.
 - **5 embedding providers, 4 vector DBs.** OpenAI · Google · Voyage · Cohere · fastembed. pgvector · Pinecone · Qdrant · Chroma.
+- **Per-database collection names.** Derived names are normalised to the target's rules, and an illegal explicit `--collection` fails before any embedding spend.
 - **Provider-agnostic.** Same flags, same UX, same lockfile shape.
 - **CI-friendly.** Deterministic chunk IDs, exit codes that mean things, no interactive prompts in non-TTY.
 
 Sibling of [`auto-seed`](https://www.npmjs.com/package/auto-seed) — same opinionated, one-command philosophy.
 
-## What's new in v1.2
+## What's new
+
+- **Sync with prune.** `auto-embed sync` reconciles one collection against a durable manifest: added, updated, unchanged and missing sources, an optional `--prune` that deletes a retired source's vectors, and a `--dry-run` that predicts all of it. It never auto-reconciles a rename; it reports one. See [Syncing a collection](#syncing-a-collection) and [`docs/sync.md`](./docs/sync.md).
+- **Content-addressed chunk IDs.** A chunk's ID depends on its source, its structural position and its text — not on a global chunk index or the absolute path. Moves are free, insertions are cheap, and a chunker-version bump (`6`) makes the first run after an upgrade re-embed each file once.
+- **Per-vector-DB collection naming.** Chroma, pgvector, Pinecone and Qdrant each accept a different set of names. Derived names are normalised per target; an explicit name is validated before the first embedding call. See [Collection names](#collection-names).
+- **CI that runs.** Four legs (Ubuntu Node 20 and 22, macOS 22, Windows 22) on `npm ci` against a committed `package-lock.json`, with no commit-message gate.
+
+Also in the v1.2 line:
 
 - **Real repository inputs.** Mix explicit files, quoted globs, and recursive directories. Paths are normalized, de-duplicated, and sorted before ingestion; repository build/cache directories and symlink recursion are skipped safely.
 - **Content-safe fallback.** Unknown text extensions fall back with a warning, while binary content and malformed supported formats fail clearly instead of producing garbage chunks.
@@ -22,9 +31,6 @@ Sibling of [`auto-seed`](https://www.npmjs.com/package/auto-seed) — same opini
 - **Crash-safe continuation.** Batch checkpoints prevent successful embeddings from being paid for twice. Replacement vectors land before old IDs are deleted, and interrupts leave resumable state.
 - **Bounded large-file paths.** TXT, logs, supported code, CSV, and JSONL stream through hashing, parsing, chunking, and batching. Whole-document formats have an explicit 100 MB limit and actionable conversion guidance.
 - **Measured ingestion quality.** A private offline evaluator tracks Hit Rate, Recall@K, Precision@K, MRR, and nDCG without adding a public query API.
-- **Release evidence.** CI exercises Ubuntu, macOS, and Windows and checks the built CLI, circular dependencies, retrieval thresholds, package contents/size, and the 500 ms cold-start budget.
-
-The GitHub `v1.2` release series contains these changes. npm remains on the prior published version until the v1.2 package is intentionally published there.
 
 ---
 
@@ -39,6 +45,16 @@ npx @seifkhaled/auto-embed embed ./README.md --local
 # Or install globally and use the short name:
 npm i -g @seifkhaled/auto-embed
 auto-embed embed ./README.md --local
+```
+
+The latest published version is `1.2.5`. It predates `sync`, the content-addressed chunk IDs and the collection-name validation described here; those ship in the next release. To run them today, build the current `main`:
+
+```bash
+git clone https://github.com/sefodotdev/auto-embed.git
+cd auto-embed
+npm ci
+npm run build
+node dist/index.js sync ./docs --collection handbook --dry-run
 ```
 
 ## Quick start
@@ -63,6 +79,10 @@ npx @seifkhaled/auto-embed init
 npx @seifkhaled/auto-embed embed ./docs/handbook.pdf
 npx @seifkhaled/auto-embed embed "./docs/**/*.md" --collection handbook
 npx @seifkhaled/auto-embed embed ./docs --collection handbook
+
+# Keep one collection matching a folder
+# (sync ships in the next release — see Install to build it from main)
+auto-embed sync ./docs --collection handbook
 ```
 
 The `init` flow asks you to pick an embedding provider, paste a key, pick a vector DB, and paste a connection. The config lives in `~/.auto-embed/config.json` with mode `0600` and is masked on display.
@@ -102,6 +122,24 @@ See [`docs/providers/`](./docs/providers/) and [`docs/vector-dbs/`](./docs/vecto
 
 ---
 
+## Collection names
+
+Every chunk lands in one collection: a Chroma collection, a Pinecone index, a Qdrant collection, or a pgvector table. Each target accepts a different set of names.
+
+- `--collection <name>` is used exactly as typed. It is never renamed or repaired.
+- Without `--collection`, the name is derived from the input filename: `handbook.md` → `handbook`, `Foo Bar.PDF` → `foo-bar`. The derived name is then normalised into something the target accepts — `h.md` becomes `h-docs` on Chroma (which requires at least three characters), and `my-doc.md` becomes `my_doc` on pgvector (which allows no hyphens).
+- Normalisation is deterministic: lowercase, runs of illegal characters replaced by the target's separator, `-docs`/`_docs` appended when the name is too short, and a leading `_` added when a pgvector name would start with a digit.
+- An explicit `--collection` the target rejects is a user/config error: exit code `1`, a hint naming the normalised form, and no embedding call or database write. It is never silently rewritten, because that would put your vectors somewhere you did not ask for.
+
+What each target accepts, as enforced by `src/vector-dbs/naming.ts`:
+
+- **Chroma** — 3 to 512 characters from `[a-zA-Z0-9._-]`, starting and ending with an alphanumeric character, without `..` and not an IP address. Derived names use `-`.
+- **pgvector** — `[a-z_][a-z0-9_]*`, at most 63 characters (PostgreSQL truncates longer identifiers). Derived names use `_`.
+- **Pinecone** — 1 to 45 lowercase alphanumeric characters or `-`, starting and ending with an alphanumeric character. Derived names use `-`.
+- **Qdrant** — 1 to 255 characters without `<`, `>`, `:`, `"`, `/`, `\`, `|`, `?`, `*` or NUL, and not `.` or `..`. Derived names use `-`.
+
+---
+
 ## Common flags
 
 | Flag | Default | Description |
@@ -115,19 +153,26 @@ See [`docs/providers/`](./docs/providers/) and [`docs/vector-dbs/`](./docs/vecto
 | `--overlap <n>` | `100` (tokens) | Token overlap between chunks. |
 | `--splitter <type>` | from extension | `recursive` · `markdown` · `pdf` · `html` · `code` · `jsonl` · `csv`. |
 | `--metadata <k=v,…>` | none | Static metadata stamped onto every chunk. |
+| `--batch-size <n>` | provider default | Batch size for embedding API calls. |
+| `--concurrency <n>` | `4` | Parallel embedding requests. |
+| `--force` | off | Ignore the lockfile; re-embed and replace. |
+| `--dry-run` | off | `embed`: print the plan, chunk table and USD cost estimate. `sync`: report what would change. Embed and delete nothing. |
+| `--verbose` | off | Debug logging. |
+
+`embed` adds, on top of these:
+
+| Flag | Default | Description |
+|---|---|---|
 | `--plan` | off | One LLM call to tune the plan (cheap; reuse via `--plan plan.json`). |
 | `--plan <path>` | — | Reuse a saved plan; **skips the LLM call entirely**. |
 | `--plan-only` | off | Write the plan and stop; no embedding. |
 | `--out <path>` | mode-dependent | Output path for `--plan-only` (`plan.json`) or one combined `--show-chunks` report. |
-| `--batch-size <n>` | provider default | Batch size for embedding API calls. |
-| `--concurrency <n>` | `4` | Parallel embedding requests. |
-| `--force` | off | Ignore the lockfile; re-embed and replace. |
-| `--dry-run` | off | Print the plan + chunk table + USD cost estimate; embed nothing. |
 | `--show-chunks` | off | Write every would-be chunk to a text file; embed nothing. |
 | `--out-vectors <path>` | none | Also atomically write ordered vectors to one JSONL file for inspection. |
-| `--verbose` | off | Debug logging. |
 
-Run `auto-embed embed --help` for the complete list.
+`sync` adds `--prune` (delete the vectors of sources no longer in this run), and requires exactly one collection for the whole run.
+
+Run `auto-embed embed --help` or `auto-embed sync --help` for the complete list.
 
 ---
 
@@ -161,9 +206,15 @@ npx @seifkhaled/auto-embed embed ./docs --collection handbook
 # Keep an inspectable local copy of the vectors while upserting
 npx @seifkhaled/auto-embed embed ./docs --local --out-vectors docs-vectors.jsonl
 
+# Keep a collection matching a folder. The first run writes the manifest;
+# --prune only works once that manifest exists.
+auto-embed sync ./docs --collection handbook
+auto-embed sync ./docs --collection handbook --prune --dry-run
+auto-embed sync ./docs --collection handbook --prune
+
 # CI: deterministic, non-interactive
-DATABASE_URL=… npx @seifkhaled/auto-embed embed ./docs/handbook.md \
-  --provider openai --db pgvector --collection handbook --yes
+DATABASE_URL=… auto-embed sync ./docs \
+  --provider openai --db pgvector --collection handbook
 ```
 
 More patterns in [`examples/`](./examples/).
@@ -172,13 +223,11 @@ More patterns in [`examples/`](./examples/).
 
 Pass `--show-chunks` to stop after parsing and chunking. Without `--out`, each input writes a source-specific report named `<filename>-chunks.txt` in the current directory (for example, `handbook.pdf` writes `handbook-chunks.txt`). Pass `--out <path>` to combine multiple inputs into one report. This mode does not initialize an embedding provider, connect to a vector database, write a lockfile, or create any embeddings. Each entry contains the exact chunk text, its deterministic ID, token count, and metadata.
 
-Use `--out <path>.txt` to choose a different output file. When `--out` is provided with multiple input files, their chunks are collected into that report.
-
 ### Input expansion and fallback
 
 Input arguments may be explicit files, quoted glob patterns, or directories. Directories recurse through files; results are normalized, de-duplicated, and sorted so shell-expanded and CLI-expanded inputs behave consistently. Default recursive ignores cover `.git`, `node_modules`, `.auto-embed`, `dist`, and `chroma`, and symlinked directories are not traversed. Passing an explicit file bypasses those directory ignores.
 
-If an input or quoted pattern matches nothing, the command exits as a user/config error and prints an actionable hint. Matching the same file through a directory, glob, and explicit argument still processes it only once.
+If an input or quoted pattern matches nothing, the command exits as a user/config error and prints an actionable hint. Matching the same file through a directory, glob, and explicit argument still processes it only once. `sync` accepts an existing but empty directory, because "this folder is now empty" is a legitimate thing to reconcile; a path that does not exist, or a glob that matches nothing, is still an error.
 
 Unknown extensions are inspected before parsing. Text-like content falls back to the recursive text parser with a warning. Binary content and malformed files with a supported extension fail with a parser error.
 
@@ -188,10 +237,7 @@ Unknown extensions are inspected before parsing. Text-like content falls back to
 
 ## Syncing a collection
 
-`embed` adds and updates. It never notices a document you deleted, so that
-document's vectors stay in the collection forever. `sync` closes the gap: it
-ingests exactly what `embed` would for the same inputs, then reconciles the
-collection against a manifest of every source it has written.
+`embed` adds and updates. It never notices a document you deleted, so that document's vectors stay in the collection forever. `sync` closes the gap: it ingests exactly what `embed` would for the same inputs, then reconciles the collection against a manifest of every source it has written.
 
 ```bash
 # Ingest ./docs into the handbook collection and record its sources
@@ -204,31 +250,20 @@ auto-embed sync ./docs --collection handbook --prune
 auto-embed sync ./docs --collection handbook --prune --dry-run
 ```
 
-`sync` needs one collection name: pass `--collection` or save a default with
-`auto-embed init`. Every input in the run lands in that collection.
+`sync` needs one collection name: pass `--collection` or save a default with `auto-embed init`. Every input in the run lands in that collection.
 
 How reconciliation works:
 
-- Each run records one entry per source in `.auto-embed/manifests/`, keyed by
-  collection **and** vector DB: the cwd-relative path, content hash, plan hash,
-  chunk IDs, embedding model, and dimensions.
-- A source in the manifest that this run did not visit is reported as missing.
-  With `--prune` its vectors are deleted; without it they are left alone.
-- An input directory that is now empty still reconciles, so deleting a
-  collection's last document and re-running `sync <dir> --prune` removes it. A
-  path that does not exist, or a glob that matches nothing, is still an error.
-- `--prune` deletes exactly the chunk IDs the entry owns, and only after every
-  upsert in this run has succeeded. It never deletes a row it cannot attribute
-  to an entry, and it refuses to run when no manifest exists (exit code `1`)
-  rather than guessing.
-- A source that disappears from one path and appears at another with identical
-  bytes is reported as a likely rename. Nothing is merged: the old entry
-  survives until a `--prune` removes it like any other missing source.
-- The run ends with a summary line: added, updated, unchanged, removed, vectors
-  deleted, and the estimated USD that reusing unchanged chunks avoided.
+- Each run records one entry per source in `.auto-embed/manifests/`, keyed by collection **and** vector DB: the cwd-relative path, content hash, plan hash, chunk IDs, embedding model, and dimensions.
+- A source in the manifest that this run did not visit is reported as missing. With `--prune` its vectors are deleted; without it they are left alone.
+- An input directory that is now empty still reconciles, so deleting a collection's last document and re-running `sync <dir> --prune` removes it. A path that does not exist, or a glob that matches nothing, is still an error.
+- `--prune` deletes exactly the chunk IDs the entry owns, and only after every upsert in this run has succeeded. It never deletes a row it cannot attribute to an entry, and it refuses to run when no manifest exists (exit code `1`) rather than guessing.
+- A source that disappears from one path and appears at another with identical bytes is reported as a likely rename. Nothing is merged: the old entry survives until a `--prune` removes it like any other missing source.
+- The run ends with a summary line: added, updated, unchanged, removed, vectors deleted, and the estimated USD that reusing unchanged chunks avoided.
 
-`sync` writes the same `.auto-embed/*.lock.json` lockfiles as `embed`, so a
-second `sync` over an unchanged tree makes zero provider calls.
+`sync` writes the same `.auto-embed/*.lock.json` lockfiles as `embed`, so a second `sync` over an unchanged tree makes zero provider calls. `--force` re-embeds every chunk, which is what you need after changing the embedding model for an existing collection.
+
+The manifest format, the prune order, rename detection and the failure modes it refuses are described in [`docs/sync.md`](./docs/sync.md).
 
 ---
 
@@ -268,24 +303,28 @@ auto-embed config path                            # absolute path to the config 
 
 ## How it works
 
-```
-┌──────────┐   ┌──────────┐   ┌──────────────┐   ┌──────────┐   ┌──────────┐
-│ 1. PARSE │   │ 2. CHUNK │   │ 3. LOCKFILE  │   │ 4. EMBED │   │ 5. UPSERT│
-│ file →   │──▶│ token-   │──▶│ diff vs.     │──▶│ provider │──▶│ vector DB│
-│ sections │   │ aware    │   │ prior chunks │   │ batches  │   │ adapter  │
-└──────────┘   └──────────┘   └──────┬───────┘   └──────────┘   └──────────┘
-                                     │
-                                fast-path:
-                              "up to date" if
-                             nothing changed,
-                              0 API calls.
+```mermaid
+flowchart LR
+  A[1. Parse<br/>file → sections] --> B[2. Chunk<br/>token-aware]
+  B --> C[3. Lockfile<br/>diff vs. prior chunks]
+  C --> D[4. Embed<br/>provider batches]
+  D --> E[5. Upsert<br/>vector DB adapter]
+  C -.-> F[fast path:<br/>up to date, 0 API calls]
 ```
 
 The parser checks high-confidence content signatures instead of trusting the extension alone. Webpage captures are reduced to their main article or README—even when that content is stored inside serialized application state—while navigation, styles, scripts, feature flags, and hydration data are discarded. Recovered HTML is normalized into structural Markdown before chunking, preserving headings, lists, tables, links, and code blocks.
 
-The chunker uses `js-tiktoken` for token counts and a port of LangChain's recursive splitter (no LangChain dependency). Markdown chunks retain their full header breadcrumb. Fenced and indented code blocks are detected from the Markdown syntax tree; oversized code is emitted as complete, language-tagged fenced excerpts, while valid JSON is divided into parseable values labeled with their JSON path. Structural blocks stay together when they fit, and a final hard guard bounds pathological single blocks or records. Each chunk gets a deterministic ID derived from `sha256(sourcePath + index + chunkerVersion + text)` — same input file + same plan + same model → byte-identical chunk IDs across machines.
+The chunker uses `js-tiktoken` for token counts and a port of LangChain's recursive splitter (no LangChain dependency). Markdown chunks retain their full header breadcrumb. Fenced and indented code blocks are detected from the Markdown syntax tree; oversized code is emitted as complete, language-tagged fenced excerpts, while valid JSON is divided into parseable values labeled with their JSON path. Structural blocks stay together when they fit, and a final hard guard bounds pathological single blocks or records.
 
-A per-file lockfile lives at `./.auto-embed/<hash>.lock.json`. The directory is ignored by default because it also contains temporary job/evaluation state. Teams that deliberately share idempotency state with CI can force-add only the stable `*.lock.json` files; do not commit incomplete job manifests or local evaluation output.
+Each chunk gets a deterministic ID:
+
+```
+sha256("auto-embed:chunk:v1" NUL chunkerVersion NUL sourceKey NUL locator NUL ordinal NUL text)[:16]
+```
+
+The fields are joined by NUL bytes. `sourceKey` is the source path relative to the working directory. `locator` is structural — a header breadcrumb, PDF page, JSON path, CSV row or JSONL line — never a document-wide chunk offset, so a Markdown insertion does not shift its neighbours. A CSV row or JSONL line *is* a position, so inserting one above others moves them and they re-embed. `ordinal` keeps byte-identical chunks that share one locator distinct. The ID hashes content and structure only — not the provider or the model — and it is the row key in the collection, so identical bytes at the same relative path produce the same IDs on any machine and in any checkout directory.
+
+A per-file lockfile lives at `./.auto-embed/<sha256(sourceKey)[:16]>.lock.json`; a per-collection manifest lives under `./.auto-embed/manifests/`. The directory is ignored by default because it also contains temporary job/evaluation state. Teams that deliberately share idempotency state with CI can force-add only the stable `*.lock.json` files; do not commit job state or local evaluation output.
 
 ### The `EmbedPlan`
 
@@ -293,9 +332,10 @@ The plan is a small JSON document describing how to chunk one file: splitter typ
 
 ### Re-run semantics
 
-- File hash unchanged, plan unchanged, model unchanged → skip, `up to date`, **zero API calls**.
-- File content changed → diff chunk IDs; embed only the new ones; delete the removed ones.
-- Embedding model or dimensions changed → refuse to write (would corrupt the collection with mixed-dim vectors). Use `--force` or pick a fresh `--collection`.
+- File hash, plan, model and chunk set unchanged → skip, `up to date`, **zero API calls**.
+- File content changed → diff chunk IDs; embed only the new ones; delete the removed ones after the replacements land. A chunk whose text is unchanged but whose position metadata moved is refreshed in place where the adapter supports it, and re-embedded where it does not.
+- Embedding model, provider or dimensions changed → refuse to write, so a populated collection never mixes vector spaces. Use `--force` to replace every chunk, or pick a fresh `--collection` (a dimension change needs a fresh collection either way). `--force` only covers the sources in the run: anything left out keeps its old vectors and its manifest entry still names the old model, so a model change means running over the whole collection or starting a new one.
+- `CHUNKER_VERSION` changed (this release ships `6`) → every ID changes. The first run after an upgrade re-embeds each file once and deletes the superseded rows; runs after that are incremental again. This is a one-time cost, not a permanent regression.
 
 ### Crash recovery
 
@@ -321,11 +361,29 @@ The command atomically writes `.auto-embed/eval/evaluation.json` and a self-cont
 
 `bun run quality` runs strict typechecking, the complete test suite, the production build, a circular-dependency scan, built-CLI smoke tests, the offline retrieval gate, and npm archive/cold-start validation. The opt-in `bun run perf:large` adds the generated 128 MB TXT/JSONL memory and determinism gate.
 
-The GitHub Actions matrix covers Node 20 and 22 on Ubuntu plus Node 22 on macOS and Windows. The current v1.2 baseline is 201 passing assertions, no circular dependencies, a 108.2 KB npm archive (460.8 KB unpacked), and a measured maximum cold start of 162.9 ms against a 500 ms budget.
+CI runs on GitHub Actions in four legs: Node 20 and Node 22 on Ubuntu, Node 22 on macOS and Node 22 on Windows. Each leg installs with `npm ci` from the committed `package-lock.json`, then typechecks, runs the suite, builds, checks for circular dependencies, runs the built-CLI smoke test, the offline retrieval gate, and the package/cold-start gate. Every push to `main` and every pull request runs it; there is no commit-message or tag condition.
+
+Measured on this tree, with the command that produced each number:
+
+| Metric | Measured | Command |
+|---|---|---|
+| Tests | 377 passing across 25 files | `npm test` |
+| npm archive | ≈197 KB packed, ≈832 KB unpacked | `node test/release-check.mjs` |
+| Cold start | median 187 ms, range 130–418 ms, over 30 runs at load average 1–9; each run prints the max of its own three `--help` starts, against a 500 ms budget | `for i in $(seq 30); do node test/release-check.mjs; done` |
+
+Two caveats on those rows. The archive contains this README, so its byte count
+moves by a few hundred bytes with every edit here (`release-check` prints it to
+the byte); the rounded figures are the stable ones. Cold start is dominated by
+process start and machine load rather than by the package: beyond the 30 runs above,
+other runs of the same gate have been as low as 117 ms on an idle machine and as
+high as 490 ms under heavy load. The gate prints one max-of-three per invocation;
+the row's median and range come from running it 30 times, which is why they are
+reported as a spread. The 500 ms assertion in the gate is the claim worth trusting,
+not any single sample.
 
 ### Product boundary
 
-`auto-embed` ends after vectors are safely written. It does not ship query embedding, top-k retrieval, hybrid fusion, MMR, reranking, HyDE, prompt composition, answer generation, citations, agents, hosted synchronization, web crawling, database-row ingestion, multimodal indexing, or query-time authorization. Use the selected vector database SDK and the serving application for those concerns. The private evaluator performs retrieval only as an engineering measurement and is not included in the npm package.
+`auto-embed` ends after vectors are safely written. It does not ship query embedding, top-k retrieval, hybrid fusion, MMR, reranking, HyDE, prompt composition, answer generation, citations, agents, hosted synchronization, web crawling, database-row ingestion, multimodal indexing, or query-time authorization. `sync` reconciles an index with a folder; it does not query it. Use the selected vector database SDK and the serving application for those concerns. The private evaluator performs retrieval only as an engineering measurement and is not included in the npm package.
 
 ---
 
@@ -334,11 +392,11 @@ The GitHub Actions matrix covers Node 20 and 22 on Ubuntu plus Node 22 on macOS 
 | Code | Meaning |
 |---|---|
 | `0` | Success |
-| `1` | User / config error (missing key, invalid flag, missing file) |
+| `1` | User / config error (missing key, invalid flag, missing file, illegal collection name) |
 | `2` | Parser error (broken PDF, malformed JSON, etc.) |
 | `3` | Provider API error (auth, rate limit, LLM JSON failure after retry) |
 | `4` | Vector DB error (connection failure, schema error) |
-| `5` | Integrity error (dimension mismatch, plan-hash mismatch, etc.) |
+| `5` | Integrity error (dimension mismatch, plan-hash mismatch, unreadable manifest, etc.) |
 
 Errors print a single human-readable line plus an actionable `hint:`. Use `--verbose` for stack traces.
 
@@ -352,7 +410,7 @@ Errors print a single human-readable line plus an actionable `hint:`. Use `--ver
 pkill -f "chroma run"
 ```
 
-The fastembed model (`BAAI/bge-small-en-v1.5`, ~30 MB) is downloaded once to a local cache on first use.
+The fastembed model (`BAAI/bge-small-en-v1.5`) is downloaded once from the Hugging Face hub into `./local_cache` on first use — about 65 MB. Set `HF_ENDPOINT` to use a mirror.
 
 ---
 

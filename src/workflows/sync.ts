@@ -39,7 +39,6 @@ export interface SyncWorkflowOptions {
   /** Delete the vectors of sources that are in the manifest but not in this run. */
   prune?: boolean;
   dryRun?: boolean;
-  yes?: boolean;
 }
 
 export async function runSyncWorkflow(
