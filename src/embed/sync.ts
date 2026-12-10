@@ -314,7 +314,14 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
           // lockfile for another destination is that destination's record — and
           // possibly its only record of an interrupted refresh — so it stays.
           if (dropLocks.get(candidate.source.sourcePath)) {
-            await fsp.rm(lockfilePathFor(candidate.source.sourcePath, baseDir), { force: true });
+            // Re-read: the decision was taken before the first delete, and a
+            // source that came back and was published for another destination in
+            // between leaves a lockfile this prune never looked at. Unlinking it
+            // would erase that destination's refresh intent.
+            const current = await readLockfile(candidate.source.sourcePath, baseDir);
+            if (current !== null && lockBelongsTo(current, input, runTarget)) {
+              await fsp.rm(lockfilePathFor(candidate.source.sourcePath, baseDir), { force: true });
+            }
           }
           await persist(
             [...visitedEntries, ...missingEntries.filter((e) => !pruned.has(e.sourcePath))],

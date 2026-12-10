@@ -227,6 +227,7 @@ async function runPipelineLocked(input: PipelineInput, runLock: RunLock): Promis
         dimensions: dim,
         collection: plan.collection,
         vectorDb: input.resolved.db,
+        target,
         chunkerVersion: CHUNKER_VERSION,
         targetChunkIds: [],
         removedChunkIds: [],
@@ -354,6 +355,7 @@ async function runPipelineLocked(input: PipelineInput, runLock: RunLock): Promis
     dimensions: dim,
     collection: plan.collection,
     vectorDb: input.resolved.db,
+    target,
     chunkerVersion: CHUNKER_VERSION,
     targetChunkIds: toEmbed.map((chunk) => chunk.id),
     removedChunkIds: diff.removed,
@@ -365,10 +367,10 @@ async function runPipelineLocked(input: PipelineInput, runLock: RunLock): Promis
     await db.ensureCollection(plan.collection, dim);
 
     let job = await loadOrCreateJob(jobSpec, {
-      // A retarget resets too: the checkpoint's job key names the adapter and
-      // the collection but not the server, so a checkpoint written before the
-      // destination changed would vouch for rows that exist nowhere on this one.
-      reset: Boolean(input.force || input.captureVectors || retargeted),
+      // The job key carries the destination, so a checkpoint written for another
+      // server is a different job rather than a stale one. A retried retarget
+      // keeps the batches it already wrote instead of paying for them again.
+      reset: Boolean(input.force || input.captureVectors),
     });
     const completed = new Set(job.completedChunkIds);
     // A retired chunk is dropped and re-upserted, so a checkpoint from an earlier
@@ -457,6 +459,11 @@ async function runPipelineLocked(input: PipelineInput, runLock: RunLock): Promis
             await db.deleteByIds(plan.collection, replace);
           }
           await db.upsert(plan.collection, rows);
+          // The batch may have been in flight when a successor reclaimed this
+          // run's lease (a holder suspended past the remote expiry). The write
+          // cannot be taken back, but it must not be recorded as committed work
+          // for a run that no longer owns the source.
+          await runLock.assertHeld();
           job = await checkpointJob(job, rows.map((row) => row.id));
         });
         commitTail = commit;

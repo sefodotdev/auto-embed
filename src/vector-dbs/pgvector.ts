@@ -5,6 +5,8 @@ import { CollectionInfo, StoredRow, VectorDB } from "./types.js";
 
 interface PgArgs {
   url: string;
+  /** The environment `pg` itself reads its defaults from. */
+  env?: NodeJS.ProcessEnv;
 }
 
 interface PgClientLike {
@@ -58,11 +60,19 @@ class PgvectorAdapter implements VectorDB {
    * Host, port and database — the server the rows live in. The user and
    * password are stripped: a lockfile is meant to be committable, and the same
    * database reached with another role is still the same destination.
+   *
+   * The database has to be the one `pg` will actually connect to, which for a
+   * URL without a path is `PGDATABASE`, and failing that the user name. Two
+   * roles otherwise reach different databases through one fingerprint.
    */
   targetIdentity(): string {
     try {
       const u = new URL(this.args.url);
       const port = u.port || "5432";
+      const database =
+        decodeURIComponent(u.pathname).replace(/^\/+/, "") ||
+        this.args.env?.PGDATABASE ||
+        u.username;
       // `pg` honours query parameters that redirect the connection
       // (`?host=/var/run/postgresql`), so they are part of the destination: the
       // same URL without them can reach another server. Only the password-like
@@ -72,7 +82,7 @@ class PgvectorAdapter implements VectorDB {
         if (params.has(key)) params.set(key, "***");
       }
       const query = params.toString();
-      return `postgres://${canonicalHost(u.hostname)}:${port}${u.pathname}${query ? `?${query}` : ""}`;
+      return `postgres://${canonicalHost(u.hostname)}:${port}/${database}${query ? `?${query}` : ""}`;
     } catch {
       // A `host=… dbname=…` DSN has no URL form: keep the addressing half and
       // drop anything that looks like a password.

@@ -825,6 +825,59 @@ describe("runPipeline", () => {
     expect((await readLockfile(file))?.pending).toEqual(expect.arrayContaining([real, orphan]));
   });
 
+  it("resumes a retried retarget after the batch it committed", async () => {
+    const file = path.join(tmp, "retarget.md");
+    await fsp.writeFile(file, "# A\nalpha\n\n# B\nbeta\n\n# C\ngamma\n");
+    {
+      const { runPipeline } = await setupPipelineWithFakes(4, { dbName: "chroma" });
+      await runPipeline({
+        file,
+        config: {},
+        env: {},
+        resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+        overrides: { batchSize: 1, concurrency: 1 },
+      });
+    }
+
+    // The retarget to pgvector commits one batch and dies. Its checkpoint is for
+    // that destination, so the retry must continue it rather than pay for the
+    // batch again — a retarget used to reset on the strength of the old lockfile
+    // alone, which stays in place until the run publishes.
+    vi.resetModules();
+    let attempts = 0;
+    {
+      const { runPipeline, db } = await setupPipelineWithFakes(4, { dbName: "pgvector" });
+      db.upsert.mockImplementation(async () => {
+        attempts++;
+        if (attempts === 2) throw new Error("injected upsert failure");
+      });
+      await expect(
+        runPipeline({
+          file,
+          config: {},
+          env: {},
+          resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "pgvector" },
+          overrides: { batchSize: 1, concurrency: 1 },
+        }),
+      ).rejects.toThrow(/injected upsert failure/);
+    }
+
+    vi.resetModules();
+    const third = await setupPipelineWithFakes(4, { dbName: "pgvector" });
+    const result = await third.runPipeline({
+      file,
+      config: {},
+      env: {},
+      resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "pgvector" },
+      overrides: { batchSize: 1, concurrency: 1 },
+    });
+
+    expect(result.kind).toBe("embedded");
+    const texts = third.provider.embed.mock.calls.flatMap((call) => call[0] as string[]);
+    expect(texts).toHaveLength(2);
+    expect(texts.join("\n")).not.toContain("# A");
+  });
+
   it("re-embeds into a new target instead of retiring from the old lockfile", async () => {
     const file = path.join(tmp, "doc.md");
     await fsp.writeFile(file, "# Guide\n\nKubernetes schedules containers in a cluster.\n");
@@ -962,6 +1015,9 @@ describe("runPipeline", () => {
         dimensions: 4,
         collection: "docs",
         vectorDb: "pgvector",
+        // The job key carries the destination, so a checkpoint written for this
+        // server is the one the retarget has to find.
+        target: lock!.target,
         chunkerVersion: "7",
         targetChunkIds: [chunkIds[chunkIds.length - 1]!],
         removedChunkIds: [],
@@ -982,6 +1038,7 @@ describe("runPipeline", () => {
             dimensions: 4,
             collection: "docs",
             vectorDb: "pgvector",
+            target: spec.target,
             chunkerVersion: "7",
             targetChunkIds: spec.targetChunkIds,
             removedChunkIds: [],

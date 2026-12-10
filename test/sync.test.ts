@@ -801,6 +801,29 @@ describe("runSync", () => {
     expect(JSON.parse(await fsp.readFile(lockPath, "utf8")).target).toBe("ffffffffffffffff");
   });
 
+  it("keeps a lockfile a successor publishes while the prune is deleting", async () => {
+    await writeSource("a.md", "# A\n\nalpha body text.\n");
+    await writeSource("b.md", "# B\n\nbeta body text.\n");
+    const first = installFakes();
+    await runSync(syncInput(["a.md", "b.md"]));
+
+    await fsp.rm(path.join(tmp, "b.md"));
+    const lockPath = lockfilePathFor(path.join(tmp, "b.md"), tmp);
+    const { db } = installFakes(1536, first.db.rows, first.db.sourcePaths);
+    // b.md comes back and is published for another server while this run deletes
+    // its rows here: the prune's preflight compared a lockfile that no longer
+    // exists, so the unlink has to look again before it removes anything.
+    db.deleteByIds.mockImplementation(async () => {
+      const lock = JSON.parse(await fsp.readFile(lockPath, "utf8"));
+      await fsp.writeFile(lockPath, JSON.stringify({ ...lock, target: "ffffffffffffffff" }, null, 2));
+    });
+
+    const report = await runSync(syncInput(["a.md"], { prune: true, scopes: [tmp] }));
+
+    expect(report.pruned.map((entry) => entry.sourcePath)).toEqual(["b.md"]);
+    expect(JSON.parse(await fsp.readFile(lockPath, "utf8")).target).toBe("ffffffffffffffff");
+  });
+
   it("refuses an unreadable lockfile before deleting the rows it describes", async () => {
     await writeSource("a.md", "# A\n\nalpha body text.\n");
     const first = installFakes();

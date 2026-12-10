@@ -21,10 +21,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   over one source can no longer interleave: the second waits for the first to
   publish, then starts from what it published. A lease is reclaimed as soon as
   its holder's process is gone, and after two hours for a lease left by another
-  machine.
+  machine. Ownership is checked before every batch write and once after it, so a
+  holder that loses the lease stops without recording or publishing that batch.
+  The one window left needs a holder suspended past the remote expiry with a
+  write already in flight; no adapter offers a conditional write to fence it, and
+  a re-run with `--force` rewrites the rows.
 
 ### Fixed
 
+- A retried retarget resumes the batches it already wrote. The in-progress job
+  key now carries the destination, so a retarget's checkpoint belongs to the
+  server it was written for: a run that dies mid-retarget continues instead of
+  re-embedding every chunk on each attempt.
 - A repointed vector DB of the same kind with a collection of the same name is no
   longer mistaken for the previous destination, and rows the old lockfile
   superseded are no longer deleted on a server this run cannot prove it wrote to.
@@ -42,10 +50,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   refresh. `--prune` and `--prune-orphans` now drop a lockfile only when it names
   this collection on this server; a foreign one is kept, and the orphan sweep
   says so instead of staying silent.
-- An IPv6 loopback listener no longer fingerprints as the IPv4 one. `localhost`
-  and `127.0.0.1` are still folded — they are the same address — but `[::1]` is
-  kept distinct, since two listeners on one port can serve different databases
-  and folding them would let a run report the other destination up to date.
+- A destination is fingerprinted by the host as written. Only case and the
+  brackets around an IPv6 literal are folded, because only the resolver knows
+  where `localhost` lands — it may answer `::1`, where a second listener on the
+  same port serves another database. Folding any spelling into another would let
+  a run report that destination up to date and write nothing; respelling a host
+  instead re-embeds once. A pgvector URL without a database path fingerprints the
+  database `pg` will really connect to (`PGDATABASE`, then the user name), so two
+  roles no longer share one identity.
 
 ## 2.0.0 — 2026-12-10
 

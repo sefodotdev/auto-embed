@@ -9,22 +9,25 @@ import type { VectorDB } from "../../src/vector-dbs/types.js";
 const chroma = (url: string) => createChromaAdapter({ url, autoSpawn: false });
 
 describe("targetIdentity", () => {
-  it("folds the spellings of one IPv4 loopback address into one destination", () => {
+  it("folds only the spellings that cannot change where a connection lands", () => {
     const local = chroma("http://localhost:8000").targetIdentity?.();
-    expect(chroma("http://127.0.0.1:8000").targetIdentity?.()).toBe(local);
     expect(chroma("http://LocalHost:8000").targetIdentity?.()).toBe(local);
-    // A different host is still a different destination.
+    expect(chroma("http://[::1]:8000").targetIdentity?.()).toBe(
+      chroma("http://[0:0:0:0:0:0:0:1]:8000").targetIdentity?.(),
+    );
+    // A different host is a different destination.
     expect(chroma("http://chroma.internal:8000").targetIdentity?.()).not.toBe(local);
   });
 
-  it("keeps an IPv6 loopback listener distinct from the IPv4 one", () => {
-    // Two listeners on one port can serve different databases, so folding them
-    // would let a run call the other destination up to date and write nothing.
-    expect(chroma("http://[::1]:8000").targetIdentity?.()).not.toBe(
-      chroma("http://127.0.0.1:8000").targetIdentity?.(),
-    );
-    // The bracketed spelling is stable: one identity per endpoint, not per form.
-    expect(chroma("http://[::1]:8000").targetIdentity?.()).toBe(
+  it("does not fold one host into another on the resolver's behalf", () => {
+    // The adapters send the host as written, and only the resolver knows where
+    // it lands: `localhost` may answer `::1`, where a second listener on the same
+    // port serves another database. Folding them would let a run call that
+    // destination up to date and write nothing.
+    const local = chroma("http://localhost:8000").targetIdentity?.();
+    expect(chroma("http://127.0.0.1:8000").targetIdentity?.()).not.toBe(local);
+    expect(chroma("http://[::1]:8000").targetIdentity?.()).not.toBe(local);
+    expect(chroma("http://127.0.0.1:8000").targetIdentity?.()).not.toBe(
       chroma("http://[::1]:8000").targetIdentity?.(),
     );
   });
@@ -108,6 +111,31 @@ describe("targetFingerprint", () => {
       targetIdentity: () => db.targetIdentity!(),
     };
     expect(targetFingerprint(impostor)).not.toBe(targetFingerprint(db));
+  });
+
+  it("names the database a pgvector URL will really connect to", () => {
+    // `pg` falls back to PGDATABASE and then the user name, so a URL without a
+    // path sends two roles to two different databases under one fingerprint.
+    expect(createPgvectorAdapter({ url: "postgres://alice@db" }).targetIdentity?.()).toBe(
+      "postgres://db:5432/alice",
+    );
+    expect(createPgvectorAdapter({ url: "postgres://bob@db" }).targetIdentity?.()).not.toBe(
+      createPgvectorAdapter({ url: "postgres://alice@db" }).targetIdentity?.(),
+    );
+    expect(
+      createPgvectorAdapter({ url: "postgres://alice@db", env: { PGDATABASE: "handbook" } })
+        .targetIdentity?.(),
+    ).toBe("postgres://db:5432/handbook");
+    // An explicit path wins over the environment, as it does in `pg`.
+    expect(
+      createPgvectorAdapter({ url: "postgres://alice@db/docs", env: { PGDATABASE: "handbook" } })
+        .targetIdentity?.(),
+    ).toBe("postgres://db:5432/docs");
+    expect(
+      createPgvectorAdapter({ url: "postgres://alice@db/docs" }).targetIdentity?.(),
+    ).not.toBe(
+      createPgvectorAdapter({ url: "postgres://alice@db/api" }).targetIdentity?.(),
+    );
   });
 
   it("falls back to the adapter name for an adapter that reports no identity", () => {
