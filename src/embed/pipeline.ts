@@ -161,6 +161,9 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
       previous.chunks.length === chunks.length &&
       diff.added.length === 0 &&
       diff.removed.length === 0 &&
+      // A pending replacement means a row may be missing from the collection:
+      // this run has to replace it, never report the source as unchanged.
+      (previous.pending?.length ?? 0) === 0 &&
       // Metadata is part of what a run rewrites, so a changed payload is not
       // "up to date" even when every ID survived.
       chunks.every((c) => sameMeta(lockedMeta.get(c.id), c.meta))
@@ -221,7 +224,16 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
   };
   // --force and vector export re-send every chunk, so they must replace these
   // rows too: a fresh vector merged over the old payload keeps the stale key.
-  const retiredMeta = chunks.filter((c) => lockedMeta.has(c.id) && droppedKeys(c));
+  //
+  // A chunk whose row a previous run deleted but never replaced (the run died
+  // between the delete and the upsert) is absent from the lockfile, so its
+  // dropped keys cannot be observed from `lockedMeta`: it would look like a plain
+  // addition, and a merging adapter would keep the stale payload key forever.
+  // `pending` keeps that intent across runs.
+  const pendingFromLock = new Set(previous?.pending ?? []);
+  const retiredMeta = chunks.filter(
+    (c) => (lockedMeta.has(c.id) && droppedKeys(c)) || pendingFromLock.has(c.id),
+  );
   const retiredIds = new Set(retiredMeta.map((c) => c.id));
   const metaOnly = staleMeta.filter((c) => !retiredIds.has(c.id));
   const metaOnlyIds = new Set(metaOnly.map((c) => c.id));
@@ -281,16 +293,17 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
       log.info(pc.dim(`embedding ${remaining.length} new chunk${remaining.length === 1 ? "" : "s"} via ${provider.name}…`));
     }
 
-    // A record that is about to be dropped must leave the lockfile before the
-    // delete is sent, not after it returns: a dropped connection can hide a
+    // A record that is about to be dropped leaves the lockfile's `chunks` before
+    // the delete is sent, not after it returns: a dropped connection can hide a
     // delete the server already applied, and a lockfile that still vouches for
-    // the row makes the next run skip it forever. Retracting first means the only
-    // failure mode is a lockfile that under-reports, which the next run repairs
-    // by re-embedding.
+    // the row makes the next run skip it forever. `pending` carries the
+    // replacement intent forward, so a run that dies here does not turn the
+    // chunk into a plain addition whose upsert would merge the stale key back in.
     if (lock && retiredIds.size > 0) {
       await writeLockfile({
         ...lock,
         chunks: lock.chunks.filter((chunk) => !retiredIds.has(chunk.id)),
+        pending: [...retiredIds],
       });
     }
 
@@ -334,7 +347,11 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
         metaOnly.map((c) => ({ id: c.id, meta: c.meta })),
       );
     }
-    if (diff.removed.length > 0) await db.deleteByIds(plan.collection, diff.removed);
+    // Chunks a previous run retracted that the current plan no longer produces
+    // are deleted: their rows may or may not still exist.
+    const orphanedPending = [...pendingFromLock].filter((id) => !newIds.includes(id));
+    const toDelete = [...diff.removed, ...orphanedPending];
+    if (toDelete.length > 0) await db.deleteByIds(plan.collection, toDelete);
 
     const newLock: Lockfile = {
       version: 1,
@@ -350,6 +367,7 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
       // Every chunk's stored payload now matches its current metadata, whether it
       // was re-embedded or refreshed in place.
       chunks: chunks.map((c) => ({ id: c.id, meta: c.meta })),
+      pending: [],
       timestamp: new Date().toISOString(),
     };
     const lockfilePath = await writeLockfile(newLock);

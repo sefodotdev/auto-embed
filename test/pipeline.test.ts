@@ -2,7 +2,8 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { hashFile, legacyLockfilePathFor, readLegacyLockfile, readLockfile } from "../src/lockfile.js";
+import { hashFile, legacyLockfilePathFor, readLegacyLockfile, readLockfile, writeLockfile } from "../src/lockfile.js";
+import type { Lockfile } from "../src/lockfile.js";
 import { heuristicPlan } from "../src/plan/heuristic.js";
 import { hashPlan } from "../src/plan/schema.js";
 import type { Embedded } from "../src/embed/engine.js";
@@ -664,11 +665,13 @@ describe("runPipeline", () => {
     ).rejects.toThrow(/db rejected the replacement/);
 
     const lock = await readLockfile(file);
-    // Whatever the lock claims must still be in the collection.
+    // Whatever the lock claims must still be in the collection, and the row it
+    // no longer vouches for is recorded as still needing its replacement.
     for (const chunk of lock?.chunks ?? []) {
       expect(db.stored.has(chunk.id)).toBe(true);
     }
     expect(lock?.chunks ?? []).toHaveLength(0);
+    expect(lock?.pending ?? []).toHaveLength(1);
   });
 
   it("stops vouching for a row whose delete lands but never comes back", async () => {
@@ -708,6 +711,53 @@ describe("runPipeline", () => {
     const lock = await readLockfile(file);
     expect(db.stored.size).toBe(0);
     expect(lock?.chunks ?? []).toHaveLength(0);
+    expect(lock?.pending ?? []).toHaveLength(1);
+  });
+
+  it("replaces a row a previous run retracted but never replaced", async () => {
+    const file = path.join(tmp, "doc.md");
+    await fsp.writeFile(file, "# Guide\n\nKubernetes schedules containers in a cluster.\n");
+    const rows = new Map<string, Record<string, unknown>>();
+    let lock: Lockfile | null = null;
+    {
+      const { runPipeline, db } = await setupPipelineWithFakes();
+      await runPipeline({
+        file,
+        config: {},
+        env: {},
+        resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+        overrides: { metadata: { owner: "ada" } },
+      });
+      for (const [rowId, meta] of db.stored) rows.set(rowId, { ...meta });
+      lock = await readLockfile(file);
+    }
+
+    // The state a run leaves when it retracts a row and then dies before the
+    // delete is committed: the lockfile no longer lists the chunk but the
+    // collection still holds the old payload, and `pending` records the intent.
+    const retracted = lock!.chunks.map((c) => c.id);
+    await writeLockfile({ ...lock!, chunks: [], pending: retracted });
+    expect([...rows.values()][0]).toHaveProperty("owner");
+
+    // The chunk now looks like an addition, so only `pending` can tell the run
+    // that a plain upsert would merge the stale owner key back into the row.
+    vi.resetModules();
+    const { runPipeline, db } = await setupPipelineWithFakes(4, { stored: rows });
+    const r = await runPipeline({
+      file,
+      config: {},
+      env: {},
+      resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+    });
+
+    expect(r.kind).toBe("embedded");
+    const [id] = [...db.stored.keys()];
+    expect(db.stored.get(id!)).not.toHaveProperty("owner");
+    expect(db.writes.filter((w) => w.ids.includes(id!)).map((w) => w.op)).toEqual([
+      "delete",
+      "upsert",
+    ]);
+    expect((await readLockfile(file))?.pending).toEqual([]);
   });
 
   it("re-embeds retained chunks when the adapter cannot refresh metadata", async () => {

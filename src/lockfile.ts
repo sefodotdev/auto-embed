@@ -24,6 +24,10 @@ export const LockfileSchema = z.object({
       meta: z.record(z.unknown()),
     }),
   ),
+  // IDs whose stored payload must be replaced wholesale (delete, then upsert):
+  // their row may already be gone, so the lockfile must not claim they are
+  // current. Written before the delete and cleared by the run that replaces them.
+  pending: z.array(z.string().length(16)).optional(),
   timestamp: z.string().datetime(),
 });
 export type Lockfile = z.infer<typeof LockfileSchema>;
