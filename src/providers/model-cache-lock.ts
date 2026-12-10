@@ -188,10 +188,36 @@ async function claimEpoch(dir: string, prefix: string, epoch: number, holder: Lo
   }
   try {
     await handle.writeFile(JSON.stringify(holder));
-  } finally {
+  } catch (err) {
+    await handle.close().catch(() => {});
+    await removeOwnLease(dir, prefix, epoch, holder);
+    throw err;
+  }
+  try {
     await handle.close();
+  } catch (err) {
+    // The content landed but the close failed: the lease is unusable to us and
+    // still names our live pid, so it would block our own retries for waitMs.
+    await removeOwnLease(dir, prefix, epoch, holder);
+    throw err;
   }
   return true;
+}
+
+/**
+ * Remove `<prefix><epoch>` only while it still carries this holder's token. The
+ * file can have been pruned and re-claimed by another process in the meantime,
+ * and that lease is not ours to delete.
+ */
+async function removeOwnLease(
+  dir: string,
+  prefix: string,
+  epoch: number,
+  holder: LockHolder,
+): Promise<void> {
+  const current = await readLease(leasePath(dir, prefix, epoch), epoch).catch(() => undefined);
+  if (current && current.holder && current.holder.token !== holder.token) return;
+  await fsp.rm(leasePath(dir, prefix, epoch), { force: true }).catch(() => {});
 }
 
 /**
@@ -309,7 +335,16 @@ export async function acquireModelCacheLock(
       // a stranded lease would block this process and every other for waitMs.
       let others: Lease[];
       try {
-        others = (await listLeases(lockDir, prefix)).filter(
+        const listed = await listLeases(lockDir, prefix);
+        // Our write can land in an unlinked inode: if we stalled past the
+        // handshake window another process can prune our empty epoch and take
+        // the same number, and the lease on disk at `epoch` is then its. Only
+        // our token there proves the epoch is ours.
+        if (listed.find((lease) => lease.epoch === epoch)?.holder?.token !== holder.token) {
+          await sleep(pollMs);
+          continue;
+        }
+        others = listed.filter(
           (lease) => lease.epoch !== epoch && leaseIsLive(lease, staleMs, Date.now()),
         );
       } catch (err) {

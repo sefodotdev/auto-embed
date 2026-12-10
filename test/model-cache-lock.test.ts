@@ -337,6 +337,68 @@ describe("model cache lock", () => {
     await lock.release();
   });
 
+  it("removes the lease when writing or closing it fails", async () => {
+    // The lease names our own live pid, so leaving it behind blocks this
+    // process's retries for the whole waitMs.
+    const realOpen = fsp.open;
+    const spy = vi.spyOn(fsp, "open").mockImplementation(async (...args: any[]) => {
+      const handle = await (realOpen as any)(...args);
+      if (args[1] === "wx") {
+        return {
+          writeFile: handle.writeFile.bind(handle),
+          close: async () => {
+            await handle.close().catch(() => {});
+            throw Object.assign(new Error("EIO"), { code: "EIO" });
+          },
+        };
+      }
+      return handle;
+    });
+    try {
+      await expect(
+        acquireModelCacheLock(cacheDir, KEY, { pollMs: 5, waitMs: 300 }),
+      ).rejects.toMatchObject({ code: "EIO" });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await leaseFiles()).toEqual([]);
+  });
+
+  it("does not admit itself through a rival that reused its epoch number", async () => {
+    // A stall past the handshake window lets another process prune our empty
+    // epoch and take the same number. Our write then lands in an unlinked
+    // inode while the file on disk belongs to the rival.
+    await writeLease(1, { pid: DEAD_PID, host: os.hostname(), token: "dead" });
+    const rivalPath = path.join(paths().lockDir, `${paths().leasePrefix}2`);
+    const realOpen = fsp.open;
+    let injected = false;
+    const spy = vi.spyOn(fsp, "open").mockImplementation(async (...args: any[]) => {
+      const handle = await (realOpen as any)(...args);
+      if (!injected && args[1] === "wx" && String(args[0]).endsWith(`${paths().leasePrefix}2`)) {
+        injected = true;
+        await fsp.rm(rivalPath, { force: true });
+        await fsp.writeFile(
+          rivalPath,
+          JSON.stringify({ pid: process.pid, host: os.hostname(), startedAt: "r", token: "RIVAL" }),
+        );
+      }
+      return handle;
+    });
+
+    let entered = false;
+    const pending = acquireModelCacheLock(cacheDir, KEY, { pollMs: 5, waitMs: 60_000 }).then((l) => {
+      entered = true;
+      return l;
+    });
+    await new Promise((r) => setTimeout(r, 300));
+    const enteredWhileRivalLive = entered;
+    await fsp.rm(rivalPath, { force: true });
+    const lock = await pending;
+    spy.mockRestore();
+    expect(enteredWhileRivalLive).toBe(false);
+    await lock.release();
+  });
+
   it("does not strand the lease it just claimed when the re-read fails", async () => {
     // The claim creates <lease.N> carrying our own pid, which stays live for as
     // long as this process runs. If the post-claim re-read throws without
