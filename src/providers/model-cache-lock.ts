@@ -213,16 +213,12 @@ const OWNERSHIP_READ_BACKOFF_MS = 20;
  * returning "no owner" would let a live holder age out of the handshake window
  * and be outranked, so a transient error is retried before it is believed.
  */
-async function readOwnLeaseWithRetry(
-  dir: string,
-  prefix: string,
-  epoch: number,
-): Promise<Lease | undefined> {
+async function readOwnLeaseWithRetry(filePath: string, epoch: number): Promise<Lease | undefined> {
   let lastError: unknown;
   for (let attempt = 0; attempt < OWNERSHIP_READ_ATTEMPTS; attempt += 1) {
     if (attempt > 0) await sleep(OWNERSHIP_READ_BACKOFF_MS * attempt);
     try {
-      return await readLease(leasePath(dir, prefix, epoch), epoch);
+      return await readLease(filePath, epoch);
     } catch (err) {
       lastError = err;
     }
@@ -249,7 +245,7 @@ async function removeOwnLease(
 ): Promise<void> {
   let current: Lease | undefined;
   try {
-    current = await readOwnLeaseWithRetry(dir, prefix, epoch);
+    current = await readOwnLeaseWithRetry(leasePath(dir, prefix, epoch), epoch);
   } catch {
     // Still unreadable after the retries: an inconclusive read cannot prove the
     // file is ours, so leave it. It names our own live pid, so it blocks until
@@ -273,9 +269,14 @@ async function removeOwnLease(
 
   let moved: Lease | undefined;
   try {
-    moved = await readLease(claimed, epoch);
+    moved = await readOwnLeaseWithRetry(claimed, epoch);
   } catch {
-    moved = undefined;
+    // Still unreadable after the retries, so we cannot tell whose lease this is.
+    // Leave it aside: restoring it on a guess would put a lease naming our own
+    // pid back under the live number, and `release()` has already stopped the
+    // heartbeat, so same-host acquirers would wait out the whole `waitMs`.
+    log.debug(`left the model download lease at ${claimed}: it could not be read back`);
+    return;
   }
   if (moved?.holder?.token === holder.token) {
     await fsp.rm(claimed, { force: true }).catch(() => {});

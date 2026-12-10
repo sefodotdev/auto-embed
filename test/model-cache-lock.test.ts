@@ -520,6 +520,33 @@ describe("model cache lock", () => {
     expect(JSON.parse(raw!).token).toBe("RIVAL");
   });
 
+  it("retries the read after moving the lease aside instead of restoring it", async () => {
+    // One EIO on the post-rename read must not be read as "a rival owns this":
+    // restoring our own lease on a guess puts a lease naming our pid back under
+    // the live number, and release() has already stopped the heartbeat.
+    const lock = await acquireModelCacheLock(cacheDir, KEY, { pollMs: 5, waitMs: 1_000 });
+
+    const realReadFile = fsp.readFile;
+    let failures = 0;
+    const spy = vi.spyOn(fsp, "readFile").mockImplementation(async (...args: any[]) => {
+      if (String(args[0]).includes(".releasing") && failures === 0) {
+        failures += 1;
+        throw Object.assign(new Error("EIO"), { code: "EIO" });
+      }
+      return (realReadFile as any)(...args);
+    });
+    try {
+      await lock.release();
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(failures).toBe(1);
+    expect(await leaseFiles()).toEqual([]);
+    const names = await fsp.readdir(paths().lockDir).catch(() => [] as string[]);
+    expect(names.filter((name) => name.includes(".releasing"))).toEqual([]);
+  });
+
   it("does not strand the lease it just claimed when the re-read fails", async () => {
     // The claim creates <lease.N> carrying our own pid, which stays live for as
     // long as this process runs. If the post-claim re-read throws without
@@ -667,7 +694,9 @@ describe("model cache readiness stamp", () => {
     expect(await isModelCacheReady(cacheDir, KEY)).toBe(false);
   });
 
-  it("does not publish readiness when the cache holds a symbolic link", async () => {
+  it.skipIf(process.platform === "win32")(
+    "does not publish readiness when the cache holds a symbolic link",
+    async () => {
     // The walk cannot see through a link, so a stamp recorded over one would not
     // notice its target being deleted. A second, regular model keeps the
     // inventory non-empty, which is the case that would otherwise be published.
@@ -685,7 +714,8 @@ describe("model cache readiness stamp", () => {
     } finally {
       await fsp.rm(target, { recursive: true, force: true });
     }
-  });
+    },
+  );
 
   it("does not let an unreadable bookkeeping directory reject a successful init", async () => {
     await fsp.mkdir(paths().lockDir, { recursive: true });
