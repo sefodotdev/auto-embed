@@ -299,11 +299,14 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
     // the row makes the next run skip it forever. `pending` carries the
     // replacement intent forward, so a run that dies here does not turn the
     // chunk into a plain addition whose upsert would merge the stale key back in.
-    if (lock && retiredIds.size > 0) {
+    const stillPending = new Set([...pendingFromLock, ...retiredIds]);
+    if (lock && stillPending.size > 0) {
       await writeLockfile({
         ...lock,
-        chunks: lock.chunks.filter((chunk) => !retiredIds.has(chunk.id)),
-        pending: [...retiredIds],
+        chunks: lock.chunks.filter((chunk) => !stillPending.has(chunk.id)),
+        // Carried forward, not overwritten: an ID a previous run retracted and
+        // this plan no longer produces still needs its row deleted.
+        pending: [...stillPending],
       });
     }
 
