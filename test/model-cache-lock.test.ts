@@ -452,6 +452,74 @@ describe("model cache lock", () => {
     expect(JSON.parse(raw!).token).toBe("RIVAL");
   });
 
+  it("retries an ownership read that fails before leaving the lease behind", async () => {
+    // A single EIO during cleanup must not abandon a lease naming our own live
+    // pid: every later acquirer on this host would wait out the full waitMs.
+    await writeLease(1, { pid: DEAD_PID, host: os.hostname(), token: "dead" });
+    const realReaddir = fsp.readdir;
+    let calls = 0;
+    const spy = vi.spyOn(fsp, "readdir").mockImplementation(async (...args: any[]) => {
+      if (String(args[0]).includes(".locks")) {
+        calls += 1;
+        if (calls === 2) throw Object.assign(new Error("EIO"), { code: "EIO" });
+      }
+      return (realReaddir as any)(...args);
+    });
+    const realReadFile = fsp.readFile;
+    let readFailures = 0;
+    const readSpy = vi.spyOn(fsp, "readFile").mockImplementation(async (...args: any[]) => {
+      if (String(args[0]).includes(`${paths().leasePrefix}2`) && readFailures === 0) {
+        readFailures += 1;
+        throw Object.assign(new Error("EIO"), { code: "EIO" });
+      }
+      return (realReadFile as any)(...args);
+    });
+    try {
+      await expect(
+        acquireModelCacheLock(cacheDir, KEY, { pollMs: 5, waitMs: 120 }),
+      ).rejects.toMatchObject({ code: "EIO" });
+    } finally {
+      spy.mockRestore();
+      readSpy.mockRestore();
+    }
+    expect(readFailures).toBe(1);
+    expect(await readLeases()).toEqual([expect.objectContaining({ epoch: 1, token: "dead" })]);
+  });
+
+  it("does not unlink a lease a rival claimed while it was releasing", async () => {
+    // Release must not be a read-then-unlink: the number can be pruned and
+    // re-claimed between the token check and the unlink, and the file that lands
+    // under the unlink is then the rival's live lease.
+    const lock = await acquireModelCacheLock(cacheDir, KEY, { pollMs: 5, waitMs: 1_000 });
+    const ourPath = path.join(paths().lockDir, `${paths().leasePrefix}1`);
+    const rivalBody = JSON.stringify({
+      pid: process.pid,
+      host: os.hostname(),
+      startedAt: new Date().toISOString(),
+      token: "RIVAL",
+    });
+
+    const realReadFile = fsp.readFile;
+    let swapped = false;
+    const spy = vi.spyOn(fsp, "readFile").mockImplementation(async (...args: any[]) => {
+      const out = await (realReadFile as any)(...args);
+      if (!swapped && String(args[0]) === ourPath) {
+        swapped = true;
+        await fsp.writeFile(ourPath, rivalBody);
+      }
+      return out;
+    });
+    try {
+      await lock.release();
+    } finally {
+      spy.mockRestore();
+    }
+
+    const raw = await fsp.readFile(ourPath, "utf8").catch(() => null);
+    expect(raw).not.toBeNull();
+    expect(JSON.parse(raw!).token).toBe("RIVAL");
+  });
+
   it("does not strand the lease it just claimed when the re-read fails", async () => {
     // The claim creates <lease.N> carrying our own pid, which stays live for as
     // long as this process runs. If the post-claim re-read throws without
@@ -597,6 +665,26 @@ describe("model cache readiness stamp", () => {
       }),
     );
     expect(await isModelCacheReady(cacheDir, KEY)).toBe(false);
+  });
+
+  it("does not publish readiness when the cache holds a symbolic link", async () => {
+    // The walk cannot see through a link, so a stamp recorded over one would not
+    // notice its target being deleted. A second, regular model keeps the
+    // inventory non-empty, which is the case that would otherwise be published.
+    const target = await fsp.mkdtemp(path.join(os.tmpdir(), "auto-embed-link-target-"));
+    try {
+      await fsp.writeFile(path.join(target, "model_optimized.onnx"), Buffer.alloc(24, 4));
+      await fsp.symlink(target, path.join(cacheDir, modelDir));
+      const otherDir = path.join(cacheDir, "Qdrant_bge-base-en-v1.5-onnx-Q");
+      await fsp.mkdir(otherDir, { recursive: true });
+      await fsp.writeFile(path.join(otherDir, "model_optimized.onnx"), Buffer.alloc(48, 2));
+
+      await recordModelCacheReady(cacheDir, KEY, "BAAI/bge-small-en-v1.5");
+      await expect(fsp.stat(paths().stampPath)).rejects.toThrow(/ENOENT/);
+      expect(await isModelCacheReady(cacheDir, KEY)).toBe(false);
+    } finally {
+      await fsp.rm(target, { recursive: true, force: true });
+    }
   });
 
   it("does not let an unreadable bookkeeping directory reject a successful init", async () => {

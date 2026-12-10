@@ -204,10 +204,42 @@ async function claimEpoch(dir: string, prefix: string, epoch: number, holder: Lo
   return true;
 }
 
+const OWNERSHIP_READ_ATTEMPTS = 3;
+const OWNERSHIP_READ_BACKOFF_MS = 20;
+
+/**
+ * The lease `<prefix><epoch>` is ours only if its content carries our token. A
+ * read that fails is not the same answer as a read that says "someone else":
+ * returning "no owner" would let a live holder age out of the handshake window
+ * and be outranked, so a transient error is retried before it is believed.
+ */
+async function readOwnLeaseWithRetry(
+  dir: string,
+  prefix: string,
+  epoch: number,
+): Promise<Lease | undefined> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt < OWNERSHIP_READ_ATTEMPTS; attempt += 1) {
+    if (attempt > 0) await sleep(OWNERSHIP_READ_BACKOFF_MS * attempt);
+    try {
+      return await readLease(leasePath(dir, prefix, epoch), epoch);
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw lastError;
+}
+
 /**
  * Remove `<prefix><epoch>` only while it still carries this holder's token. The
  * file can have been pruned and re-claimed by another process in the meantime,
  * and that lease is not ours to delete.
+ *
+ * A read-then-unlink would still race: the token check proves ownership only at
+ * the instant of the read, and the number can be pruned and re-claimed before
+ * the unlink lands. So the file is first moved to a name stitched from our own
+ * token, which no other holder can be using, and the token is verified *there*.
+ * Every unlink below is then on a path only this holder could have created.
  */
 async function removeOwnLease(
   dir: string,
@@ -217,17 +249,55 @@ async function removeOwnLease(
 ): Promise<void> {
   let current: Lease | undefined;
   try {
-    current = await readLease(leasePath(dir, prefix, epoch), epoch);
+    current = await readOwnLeaseWithRetry(dir, prefix, epoch);
   } catch {
-    // An inconclusive read cannot prove the file is ours, so leave it: it is
-    // non-live after HANDSHAKE_MS, which bounds the wait.
+    // Still unreadable after the retries: an inconclusive read cannot prove the
+    // file is ours, so leave it. It names our own live pid, so it blocks until
+    // this process exits rather than ageing out; deleting on a guess is worse.
     return;
   }
   // Empty or torn content cannot prove ownership either. Our own write is the
   // only way this file is empty, but a rival can prune and re-claim the number
   // between our open and this check, so an empty path is not proof.
   if (!current || !current.holder || current.holder.token !== holder.token) return;
-  await fsp.rm(leasePath(dir, prefix, epoch), { force: true }).catch(() => {});
+
+  const numbered = leasePath(dir, prefix, epoch);
+  const claimed = `${numbered}.${holder.token}.releasing`;
+  try {
+    await fsp.rename(numbered, claimed);
+  } catch (err) {
+    if (isMissing(err)) return;
+    log.debug(`could not take the model download lease for removal: ${(err as Error).message}`);
+    return;
+  }
+
+  let moved: Lease | undefined;
+  try {
+    moved = await readLease(claimed, epoch);
+  } catch {
+    moved = undefined;
+  }
+  if (moved?.holder?.token === holder.token) {
+    await fsp.rm(claimed, { force: true }).catch(() => {});
+    return;
+  }
+
+  // The number was re-claimed between our read and the rename, so what we moved
+  // is the rival's. Put it back without overwriting whoever holds the name now,
+  // and only drop our copy once the rival's lease is reachable again.
+  try {
+    await fsp.link(claimed, numbered);
+    await fsp.rm(claimed, { force: true }).catch(() => {});
+  } catch (err) {
+    // The number was claimed again while we held it aside. Leave our copy alone:
+    // unlinking it would be exactly the check-then-delete the rename exists to
+    // avoid, and this path needs our own lease to have been pruned while we were
+    // still releasing, so it is at most one stray file.
+    log.warn(
+      `could not restore the model download lease at ${numbered}; ` +
+        `left it at ${claimed} (${(err as Error).message})`,
+    );
+  }
 }
 
 /**
@@ -420,10 +490,9 @@ export async function acquireModelCacheLock(
       released = true;
       clearInterval(heartbeat);
       // Only ever our own lease, and only while it is still ours: an epoch we
-      // were overridden on never carries our token any more.
-      const current = await readLease(myPath(), myEpoch).catch(() => undefined);
-      if (current?.holder && current.holder.token !== holder.token) return;
-      await fsp.rm(myPath(), { force: true }).catch(() => {});
+      // were overridden on never carries our token any more, and the removal
+      // itself must not race a rival that re-claimed the number.
+      await removeOwnLease(lockDir, prefix, myEpoch, holder);
     },
   };
 }
@@ -435,6 +504,11 @@ async function listCacheFiles(cacheDir: string): Promise<Record<string, number> 
     for (const entry of entries) {
       if (entry.name === BOOKKEEPING_DIR) continue;
       const abs = path.join(dir, entry.name);
+      if (entry.isSymbolicLink()) {
+        // A link is not a file we can vouch for: the target lives outside this
+        // walk, so a stamp recorded here would not notice the target going away.
+        throw new Error(`symbolic link in the model cache: ${abs}`);
+      }
       if (entry.isDirectory()) {
         await walk(abs);
       } else if (entry.isFile() && !entry.name.endsWith(".part")) {
