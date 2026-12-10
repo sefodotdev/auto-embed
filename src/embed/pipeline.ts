@@ -208,13 +208,13 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
     input.force || input.captureVectors
       ? []
       : chunks.filter((c) => keptIds.has(c.id) && !sameMeta(lockedMeta.get(c.id), c.meta));
-  // Every adapter that offers a metadata-only update merges payload keys: Chroma
-  // merges on upsert as well as on update (verified against chromadb 3.4.3 —
-  // upsert, update and explicit nulls all leave the old key), and so do Qdrant
-  // setPayload and Pinecone update. A key the new plan no longer emits therefore
-  // survives forever and the database disagrees with the lockfile. The only
-  // sequence that actually replaces a payload is delete-then-upsert, so a chunk
-  // that lost a key is dropped and re-upserted in this run.
+  // Chroma merges payload keys on upsert as well as on update (verified against
+  // chromadb 3.4.3: upsert, update and explicit nulls all leave the old key), and
+  // Qdrant's setPayload and Pinecone's update merge for the same reason. A key the
+  // new plan no longer emits would survive there forever, leaving the database
+  // disagreeing with the lockfile. Delete-then-upsert replaces a payload on every
+  // adapter — including pgvector, which replaces the whole jsonb — so a chunk that
+  // lost a key goes through that path regardless of what the adapter does.
   const droppedKeys = (c: PipelineChunk): boolean => {
     const locked = lockedMeta.get(c.id);
     return Boolean(locked) && Object.keys(locked!).some((key) => !(key in c.meta));
@@ -254,6 +254,10 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
     removedChunkIds: diff.removed,
   };
 
+  // Chunk IDs whose stored row was deleted for a wholesale replacement. A failed
+  // run must not leave them recorded in the lockfile, or a later run would treat
+  // them as present and never bring them back.
+  const removedRows = new Set<string>();
   let pipelineError: unknown;
   try {
     await assertCollectionDim(db, plan.collection, dim);
@@ -281,14 +285,9 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
       log.info(pc.dim(`embedding ${remaining.length} new chunk${remaining.length === 1 ? "" : "s"} via ${provider.name}…`));
     }
 
-    if (retiredIds.size > 0) {
-      // Merging adapters cannot drop a payload key, so these rows are replaced
-      // wholesale: delete first, upsert immediately after in the same run. A
-      // crash in between leaves the row missing but still listed in the previous
-      // lockfile, so the next run re-embeds it rather than trusting it.
-      await db.deleteByIds(plan.collection, [...retiredIds]);
-    }
-
+    // Rows whose payload must be replaced wholesale are deleted inside the batch
+    // commit, directly before their upsert, so no provider call can fail between
+    // the two; a failure inside the commit is covered by `removedRows` below.
     let commitTail: Promise<void> = Promise.resolve();
     const embedded = await embedChunkStream(
       selectChunks(chunkSource(source, plan), remainingIds),
@@ -302,7 +301,15 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
       collect: Boolean(input.captureVectors),
       onBatch: (rows) => {
         const commit = commitTail.then(async () => {
+          const replace = rows.map((row) => row.id).filter((id) => retiredIds.has(id));
+          if (replace.length > 0) {
+            // A merging adapter keeps keys of a payload it overwrites, so the old
+            // row has to go before the replacement lands.
+            await db.deleteByIds(plan.collection, replace);
+            for (const id of replace) removedRows.add(id);
+          }
           await db.upsert(plan.collection, rows);
+          for (const id of replace) removedRows.delete(id);
           job = await checkpointJob(job, rows.map((row) => row.id));
         });
         commitTail = commit;
@@ -354,6 +361,19 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
     };
   } catch (err) {
     pipelineError = err;
+    if (removedRows.size > 0 && previous) {
+      // A deleted row may not have been replaced yet. Rewrite the lockfile
+      // without those chunks so the next run re-embeds them instead of trusting
+      // a record whose vector is gone.
+      try {
+        await writeLockfile({
+          ...previous,
+          chunks: previous.chunks.filter((chunk) => !removedRows.has(chunk.id)),
+        });
+      } catch (lockErr) {
+        log.warn(`failed to retire ${removedRows.size} deleted chunk(s) from the lockfile: ${(lockErr as Error).message}`);
+      }
+    }
     throw err;
   } finally {
     try {

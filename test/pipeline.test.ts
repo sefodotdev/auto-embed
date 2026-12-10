@@ -625,6 +625,42 @@ describe("runPipeline", () => {
     expect(retireOps.map((w) => w.op)).toEqual(["delete", "upsert"]);
   });
 
+  it("stops vouching for a deleted row when the replacement upsert fails", async () => {
+    const file = path.join(tmp, "doc.md");
+    await fsp.writeFile(file, "# Guide\n\nKubernetes schedules containers in a cluster.\n");
+    {
+      const { runPipeline } = await setupPipelineWithFakes();
+      await runPipeline({
+        file,
+        config: {},
+        env: {},
+        resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+        overrides: { metadata: { owner: "ada" } },
+      });
+    }
+
+    // The delete for the wholesale replacement succeeds, then the upsert fails:
+    // the row is gone but the previous lockfile still describes it.
+    vi.resetModules();
+    const { runPipeline, db } = await setupPipelineWithFakes();
+    db.upsert.mockRejectedValueOnce(new Error("db rejected the replacement"));
+    await expect(
+      runPipeline({
+        file,
+        config: {},
+        env: {},
+        resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+      }),
+    ).rejects.toThrow(/db rejected the replacement/);
+
+    const lock = await readLockfile(file);
+    // Whatever the lock claims must still be in the collection.
+    for (const chunk of lock?.chunks ?? []) {
+      expect(db.stored.has(chunk.id)).toBe(true);
+    }
+    expect(lock?.chunks ?? []).toHaveLength(0);
+  });
+
   it("re-embeds retained chunks when the adapter cannot refresh metadata", async () => {
     const file = path.join(tmp, "guide.md");
     const sections = Array.from(
