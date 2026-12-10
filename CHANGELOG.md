@@ -36,6 +36,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A downgrade from a lockfile carrying a replacement intent no longer loses that
   intent: a build that does not understand the version refuses (exit `5`) rather
   than rewriting the file without it.
+- A prune no longer deletes a lockfile that belongs to another destination. A
+  lockfile is keyed by source, so the same source synced to two servers has one
+  lockfile, and it may be the second server's only record of an interrupted
+  refresh. `--prune` and `--prune-orphans` now drop a lockfile only when it names
+  this collection on this server; a foreign one is kept, and the orphan sweep
+  says so instead of staying silent.
+- An IPv6 loopback listener no longer fingerprints as the IPv4 one. `localhost`
+  and `127.0.0.1` are still folded — they are the same address — but `[::1]` is
+  kept distinct, since two listeners on one port can serve different databases
+  and folding them would let a run report the other destination up to date.
 
 ## 2.0.0 — 2026-12-10
 

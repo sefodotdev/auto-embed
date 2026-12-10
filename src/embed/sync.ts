@@ -206,7 +206,7 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
   // dry run is documented to work without touching one, so an adapter that
   // cannot be constructed — no API key, no connection URL — leaves the identity
   // unknown instead of failing the report: the real run decides then.
-  const previewTarget = input.dryRun ? await previewDestination(input) : undefined;
+  const runTarget = await destinationFingerprint(input);
 
   // Chunk ids a dry run's preview produced, which is what its manifest would
   // claim if it were written.
@@ -219,7 +219,7 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
         sourcePath,
         known,
         resolved: input.resolved,
-        target: previewTarget,
+        target: runTarget,
         baseDir,
         force: input.force,
       });
@@ -296,10 +296,15 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
             sourcePath: candidate.source.sourcePath,
             vectors: candidate.ids.length,
           });
-          // Its vectors are gone, so the per-source lockfile no longer describes
-          // the collection. Dropping it makes a later re-add re-embed instead of
-          // trusting state whose rows were just deleted.
-          await fsp.rm(lockfilePathFor(candidate.source.sourcePath, baseDir), { force: true });
+          // Its vectors are gone from *this* destination, so a lockfile that
+          // describes it no longer does. Dropping it makes a later re-add
+          // re-embed instead of trusting state whose rows were just deleted. A
+          // lockfile for another destination is that destination's record — and
+          // possibly its only record of an interrupted refresh — so it stays.
+          const prunedLock = await readLockfile(candidate.source.sourcePath, baseDir);
+          if (prunedLock && lockBelongsTo(prunedLock, input, runTarget)) {
+            await fsp.rm(lockfilePathFor(candidate.source.sourcePath, baseDir), { force: true });
+          }
           await persist(
             [...visitedEntries, ...missingEntries.filter((e) => !pruned.has(e.sourcePath))],
           );
@@ -377,9 +382,18 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
         if (group.sourcePath === null) continue;
         const lock = await readLockfile(path.resolve(baseDir, group.sourcePath), baseDir);
         if (!lock || lock.chunks.length === 0) continue;
-        if (lock.vectorDb !== input.resolved.db || lock.collection !== input.collection) continue;
-        if (lock.target !== undefined && lock.target !== orphanTarget) continue;
         if (!lock.chunks.every((chunk) => orphanIds.has(chunk.id))) continue;
+        if (!lockBelongsTo(lock, input, orphanTarget)) {
+          // Its rows are gone here, but the lockfile names another destination:
+          // if that destination is this server under a name this build cannot
+          // prove equivalent, the lockfile now vouches for rows that are gone.
+          // Deleting it would cost the other destination its refresh intent, so
+          // it stays and the run says so.
+          log.warn(
+            `${group.sourcePath}: rows were deleted here, but its lockfile names another destination (${lock.target}); leaving it in place. Delete it with --force if this is the same server under another name.`,
+          );
+          continue;
+        }
         await fsp.rm(lockfilePathFor(group.sourcePath, baseDir), { force: true });
       }
     }
@@ -509,12 +523,12 @@ function staleVectorIds(
 }
 
 /**
- * The destination fingerprint a dry run compares its lockfiles against. A dry
- * run must not require a database that it does not write to, so an adapter that
+ * The destination fingerprint this run compares its lockfiles against. A dry run
+ * must not require a database that it does not write to, so an adapter that
  * cannot be constructed (no API key, no URL) leaves the identity unknown and the
  * preview predicts what it can — the real run is authoritative.
  */
-async function previewDestination(input: SyncInput): Promise<string | undefined> {
+async function destinationFingerprint(input: SyncInput): Promise<string | undefined> {
   try {
     const db = await resolveVectorDb({
       db: input.resolved.db,
@@ -525,10 +539,26 @@ async function previewDestination(input: SyncInput): Promise<string | undefined>
     return targetFingerprint(db);
   } catch (err) {
     log.debug(
-      `dry run: cannot fingerprint the ${input.resolved.db} destination (${(err as Error).message}); predicting without it`,
+      `cannot fingerprint the ${input.resolved.db} destination (${(err as Error).message}); comparing without it`,
     );
     return undefined;
   }
+}
+
+/**
+ * Whether a per-source lockfile describes the destination this run just deleted
+ * rows from. A lockfile is keyed by source, not by destination, so the same
+ * source synced to another collection or server has a lockfile this prune is not
+ * entitled to drop: it may be that other destination's only record of a refresh
+ * that has to be repaired rather than merged over.
+ */
+function lockBelongsTo(
+  lock: { vectorDb: string; collection: string; target?: string },
+  input: SyncInput,
+  target: string | undefined,
+): boolean {
+  if (lock.vectorDb !== input.resolved.db || lock.collection !== input.collection) return false;
+  return lock.target === undefined || target === undefined || lock.target === target;
 }
 
 /**

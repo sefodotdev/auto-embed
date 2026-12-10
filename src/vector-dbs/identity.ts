@@ -1,7 +1,11 @@
 import crypto from "node:crypto";
 import type { VectorDB } from "./types.js";
 
-const LOOPBACK = new Set(["localhost", "127.0.0.1", "::1"]);
+// `localhost` and `127.0.0.1` name the same IPv4 address in practice. `::1` is
+// deliberately not folded in: an IPv4 and an IPv6 listener on one port can be
+// different servers, so treating them as one destination would let a run report
+// the other up to date without writing to it.
+const LOOPBACK = new Set(["localhost", "127.0.0.1"]);
 
 /**
  * One spelling for a host, so an operator who writes `127.0.0.1` where the last

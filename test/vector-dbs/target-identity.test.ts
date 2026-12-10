@@ -9,13 +9,24 @@ import type { VectorDB } from "../../src/vector-dbs/types.js";
 const chroma = (url: string) => createChromaAdapter({ url, autoSpawn: false });
 
 describe("targetIdentity", () => {
-  it("folds the spellings of one loopback address into one destination", () => {
+  it("folds the spellings of one IPv4 loopback address into one destination", () => {
     const local = chroma("http://localhost:8000").targetIdentity?.();
     expect(chroma("http://127.0.0.1:8000").targetIdentity?.()).toBe(local);
-    expect(chroma("http://[::1]:8000").targetIdentity?.()).toBe(local);
     expect(chroma("http://LocalHost:8000").targetIdentity?.()).toBe(local);
     // A different host is still a different destination.
     expect(chroma("http://chroma.internal:8000").targetIdentity?.()).not.toBe(local);
+  });
+
+  it("keeps an IPv6 loopback listener distinct from the IPv4 one", () => {
+    // Two listeners on one port can serve different databases, so folding them
+    // would let a run call the other destination up to date and write nothing.
+    expect(chroma("http://[::1]:8000").targetIdentity?.()).not.toBe(
+      chroma("http://127.0.0.1:8000").targetIdentity?.(),
+    );
+    // The bracketed spelling is stable: one identity per endpoint, not per form.
+    expect(chroma("http://[::1]:8000").targetIdentity?.()).toBe(
+      chroma("http://[::1]:8000").targetIdentity?.(),
+    );
   });
 
   it("separates two remote servers of the same adapter", () => {

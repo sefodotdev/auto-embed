@@ -773,6 +773,30 @@ describe("runSync", () => {
     expect(JSON.parse(await fsp.readFile(lockPath, "utf8")).target).toBe("ffffffffffffffff");
   });
 
+  it("keeps another destination's lockfile when a manifest prune deletes its rows", async () => {
+    await writeSource("a.md", "# A\n\nalpha body text.\n");
+    await writeSource("b.md", "# B\n\nbeta body text.\n");
+    const first = installFakes();
+    await runSync(syncInput(["a.md", "b.md"]));
+
+    // b.md is synced to another server too: its lockfile names this collection
+    // and carries this collection's ids, but a destination --prune never touched.
+    const lockPath = lockfilePathFor(path.join(tmp, "b.md"), tmp);
+    const lock = JSON.parse(await fsp.readFile(lockPath, "utf8"));
+    lock.target = "ffffffffffffffff";
+    await fsp.writeFile(lockPath, JSON.stringify(lock, null, 2));
+
+    await fsp.rm(path.join(tmp, "b.md"));
+    const { db } = installFakes(1536, first.db.rows, first.db.sourcePaths);
+    const report = await runSync(syncInput(["a.md"], { prune: true, scopes: [tmp] }));
+
+    expect(report.pruned.map((entry) => entry.sourcePath)).toEqual(["b.md"]);
+    expect(db.deleteByIds).toHaveBeenCalled();
+    // The other server's rows are untouched, so its lockfile — possibly the only
+    // record of a refresh interrupted there — must survive this prune.
+    expect(JSON.parse(await fsp.readFile(lockPath, "utf8")).target).toBe("ffffffffffffffff");
+  });
+
   it("deletes rows no manifest entry claims when --prune-orphans is set", async () => {
     await writeSource("a.md", "# A\n\nalpha body text.\n");
     await writeSource("lost.md", "# Lost\n\nthe manifest that recorded me was deleted.\n");
