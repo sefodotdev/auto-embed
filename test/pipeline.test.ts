@@ -834,10 +834,12 @@ describe("runPipeline", () => {
       overrides: { collection: "second" },
     });
 
-    expect(db.writes.filter((w) => w.op === "delete")).toHaveLength(0);
-    // None of that lock's rows exist in "second", so the chunk is new there and
-    // must be embedded rather than refreshed in place.
-    expect(db.upserts.flatMap((u) => u.rows.map((r) => r.id))).toEqual([lock!.chunks[0]!.id]);
+    // Nothing in that lock vouches for rows in "second", so retirement is not
+    // derived from it; but whoever wrote the target's row is unknown, so every
+    // row is replaced rather than merged into.
+    const id = lock!.chunks[0]!.id;
+    expect(db.upserts.flatMap((u) => u.rows.map((r) => r.id))).toEqual([id]);
+    expect(db.writes.filter((w) => w.ids.includes(id)).map((w) => w.op)).toEqual(["delete", "upsert"]);
     expect((await readLockfile(file))?.pending ?? []).toEqual([]);
     expect((await readLockfile(file))?.collection).toBe("second");
   });
@@ -881,6 +883,9 @@ describe("runPipeline", () => {
     };
     const stalePath = path.join(jobsDir, "stale.job.json");
     await fsp.writeFile(stalePath, JSON.stringify(stale, null, 2));
+    // A file this cleanup cannot read belongs to no run it is responsible for: it
+    // must not fail the run after the rows are already deleted.
+    await fsp.writeFile(path.join(jobsDir, "unreadable.job.json"), "{ not json");
 
     // The plan no longer produces the chunk, so this run deletes its row: the
     // checkpoint that says it exists must not survive.
@@ -896,7 +901,8 @@ describe("runPipeline", () => {
     });
 
     const kept = await fsp.readdir(jobsDir).then((entries) => entries.filter((e) => e.endsWith(".job.json")));
-    for (const entry of kept) {
+    expect(kept).toContain("unreadable.job.json");
+    for (const entry of kept.filter((e) => e !== "unreadable.job.json")) {
       const manifest = JSON.parse(await readFile(path.join(jobsDir, entry), "utf8"));
       expect(manifest.completedChunkIds).not.toContain(chunkId);
     }

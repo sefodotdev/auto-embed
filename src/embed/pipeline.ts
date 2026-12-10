@@ -338,7 +338,10 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
       collect: Boolean(input.captureVectors),
       onBatch: (rows) => {
         const commit = commitTail.then(async () => {
-          const replace = rows.map((row) => row.id).filter((id) => retiredIds.has(id));
+          // On a retarget the destination's payload is unknown, so every row is
+          // replaced: a merging upsert over a row some earlier run left there
+          // would keep keys this plan does not emit.
+          const replace = rows.map((row) => row.id).filter((id) => retargeted || retiredIds.has(id));
           if (replace.length > 0) {
             // A merging adapter keeps keys of a payload it overwrites, so the old
             // row has to go before the replacement lands. The lockfile already

@@ -154,7 +154,11 @@ export async function forgetCompletedChunks(
   for (const entry of entries) {
     if (!entry.endsWith(".job.json")) continue;
     const manifestPath = path.join(jobsDir, entry);
-    const manifest = await readManifest(manifestPath);
+    // Every manifest in the directory is a candidate, including ones this source
+    // never wrote. A file this cleanup cannot read is not one this run is
+    // responsible for, and failing the whole run on it would strand the rows the
+    // caller has already deleted, so it is skipped rather than thrown.
+    const manifest = await readManifest(manifestPath).catch(() => null);
     if (!manifest || path.resolve(manifest.sourcePath) !== target) continue;
     if (!manifest.completedChunkIds.some((id) => dropped.has(id))) continue;
     const updated: JobManifest = {
