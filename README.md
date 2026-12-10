@@ -371,8 +371,8 @@ Measured on this tree, with the command that produced each number:
 
 | Metric | Measured | Command |
 |---|---|---|
-| Tests | 391 passing across 26 files | `npm test` |
-| npm archive | ≈199 KB packed, ≈837 KB unpacked | `node test/release-check.mjs` |
+| Tests | 396 passing across 26 files | `npm test` |
+| npm archive | ≈202 KB packed, ≈845 KB unpacked | `node test/release-check.mjs` |
 | Cold start | median 187 ms, range 130–418 ms, over 30 runs at load average 1–9; each run prints the max of its own three `--help` starts, against a 500 ms budget | `for i in $(seq 30); do node test/release-check.mjs; done` |
 
 Two caveats on those rows. The archive contains this README, so its byte count
