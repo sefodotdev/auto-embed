@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { expandInputArgs } from "../commands/inputs.js";
+import { expandInputArgs, inputScopes } from "../commands/inputs.js";
 import {
   EmbeddingProviderName,
   loadConfig,
@@ -36,8 +36,12 @@ export interface SyncWorkflowOptions {
   batchSize?: number;
   concurrency?: number;
   force?: boolean;
-  /** Delete the vectors of sources that are in the manifest but not in this run. */
+  /** Delete the vectors of sources that this run's inputs cover but no longer hold. */
   prune?: boolean;
+  /** With --prune, reconcile the whole collection instead of only the named inputs. */
+  pruneAll?: boolean;
+  /** Delete rows no manifest entry claims, found by scanning the collection. */
+  pruneOrphans?: boolean;
   dryRun?: boolean;
 }
 
@@ -76,6 +80,8 @@ export async function runSyncWorkflow(
 
     // A dry run never reaches a provider, so it must not demand a key it would
     // not use: `sync --dry-run` has to work on a machine with no credentials.
+    // An orphan scan does talk to the vector DB, though, so it still needs the
+    // credentials and location the database itself requires.
     let apiKey = "";
     if (provider !== "local" && !opts.dryRun) {
       apiKey = resolveRuntime(cfg, { provider, model, db }, process.env).apiKey;
@@ -90,10 +96,12 @@ export async function runSyncWorkflow(
       local: opts.local,
       force: opts.force,
       prune: opts.prune,
+      pruneAll: opts.pruneAll,
+      pruneOrphans: opts.pruneOrphans,
       dryRun: opts.dryRun,
       overrides: { batchSize: opts.batchSize, concurrency: opts.concurrency },
       signal,
-      scopes: inputArgs.map((arg) => path.resolve(process.cwd(), arg)),
+      scopes: inputScopes(inputArgs, process.cwd()),
     });
     printSyncReport(report);
   });
@@ -153,13 +161,20 @@ function printSyncReport(report: SyncReport): void {
     log.hint(
       fs.existsSync(path.resolve(missing.sourcePath))
         ? "It is still on disk: add it to this run's inputs, or pass --prune to drop it."
-        : "Pass --prune to delete its vectors.",
+        : "Pass --prune to delete its vectors (naming the directory that held it), or --prune-all for the whole collection.",
     );
   }
   for (const entry of report.pruned) {
     process.stdout.write(
       `${pc.green("✓")} ${report.dryRun ? "would remove" : "removed"} ${pc.bold(entry.sourcePath)} ` +
         `(${entry.vectors} vector${entry.vectors === 1 ? "" : "s"}${report.dryRun ? "" : " deleted"}).\n`,
+    );
+  }
+  for (const orphan of report.orphans) {
+    process.stdout.write(
+      `${pc.green("✓")} ${report.dryRun ? "would remove" : "removed"} ${
+        orphan.sourcePath === null ? "unattributed rows" : pc.bold(orphan.sourcePath)
+      } (${orphan.vectors} orphaned vector${orphan.vectors === 1 ? "" : "s"}${report.dryRun ? "" : " deleted"}).\n`,
     );
   }
   for (const rename of report.renames) {
@@ -171,13 +186,20 @@ function printSyncReport(report: SyncReport): void {
   const added = report.sources.filter((source) => source.status === "added").length;
   const updated = report.sources.filter((source) => source.status === "updated").length;
   const unchanged = report.sources.filter((source) => source.status === "unchanged").length;
+  const totalDeleted = report.dryRun
+    ? report.vectorsWouldDelete + report.orphanVectors
+    : report.vectorsDeleted + report.orphanVectors;
   const vectors = report.dryRun
-    ? `${report.vectorsWouldDelete} vectors would be deleted`
-    : `${report.vectorsDeleted} vectors deleted`;
+    ? `${totalDeleted} vectors would be deleted`
+    : `${totalDeleted} vectors deleted`;
+  const orphans =
+    report.orphans.length > 0
+      ? `, ${report.orphanVectors} orphaned vector${report.orphanVectors === 1 ? "" : "s"}${report.dryRun ? " would be" : ""} pruned`
+      : "";
   process.stdout.write(
     `${report.dryRun ? "sync summary (dry run)" : "sync summary"}: ` +
       `${added} added, ${updated} updated, ${unchanged} unchanged, ` +
-      `${report.pruned.length} removed, ${vectors}, ~${formatUsd(report.usdSaved)} saved\n`,
+      `${report.pruned.length} removed${orphans}, ${vectors}, ~${formatUsd(report.usdSaved)} saved\n`,
   );
 }
 

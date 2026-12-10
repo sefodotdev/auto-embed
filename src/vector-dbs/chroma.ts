@@ -6,7 +6,10 @@ import url from "node:url";
 import { AutoEmbedError, ExitCode } from "../errors.js";
 import { Embedded } from "../embed/engine.js";
 import { log } from "../log.js";
-import { CollectionInfo, VectorDB } from "./types.js";
+import { CollectionInfo, StoredRow, VectorDB } from "./types.js";
+
+/** Rows fetched per page when enumerating a collection for orphan pruning. */
+const SCAN_PAGE = 1000;
 
 interface ChromaArgs {
   /** Connection URL (e.g. http://localhost:8000) or a filesystem path (./chroma). */
@@ -26,6 +29,11 @@ interface ChromaCollection {
   update(args: { ids: string[]; metadatas?: Record<string, unknown>[] }): Promise<unknown>;
   delete(args: { ids: string[] }): Promise<unknown>;
   count(): Promise<number>;
+  get(args?: {
+    limit?: number;
+    offset?: number;
+    include?: string[];
+  }): Promise<{ ids: string[]; metadatas?: Array<Record<string, unknown> | null> }>;
 }
 
 interface ChromaClientLike {
@@ -255,6 +263,45 @@ class ChromaAdapter implements VectorDB {
         ExitCode.VectorDb,
       );
     }
+  }
+
+  async scan(collection: string): Promise<readonly StoredRow[]> {
+    const client = await this.ensureClient();
+    let coll: ChromaCollection;
+    try {
+      coll = await client.getCollection({ name: collection, embeddingFunction: null });
+    } catch (err) {
+      if (isChromaNotFound(err)) return [];
+      throw new AutoEmbedError(
+        `chroma: failed to read collection "${collection}": ${(err as Error).message}`,
+        ExitCode.VectorDb,
+      );
+    }
+    const rows: StoredRow[] = [];
+    try {
+      // Chroma caps a single get(); page through so a large collection is
+      // enumerated without one oversized response.
+      for (let offset = 0; ; offset += SCAN_PAGE) {
+        const page = await coll.get({
+          limit: SCAN_PAGE,
+          offset,
+          include: ["metadatas"],
+        });
+        const metadatas = page.metadatas ?? [];
+        page.ids.forEach((id, index) => {
+          const meta = metadatas[index] ?? null;
+          const sourcePath = meta && typeof meta.sourcePath === "string" ? meta.sourcePath : undefined;
+          rows.push({ id, sourcePath });
+        });
+        if (page.ids.length < SCAN_PAGE) break;
+      }
+    } catch (err) {
+      throw new AutoEmbedError(
+        `chroma: failed to scan collection "${collection}": ${(err as Error).message}`,
+        ExitCode.VectorDb,
+      );
+    }
+    return rows;
   }
 
   async close(): Promise<void> {

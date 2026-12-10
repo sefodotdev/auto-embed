@@ -360,9 +360,13 @@ function pathLabel(sourcePath: string): string {
   return parts[parts.length - 1] ?? sourcePath;
 }
 
-function lockfileIntegrityCheck(
+/**
+ * The refusals a run over an existing lockfile would hit. Shared with the
+ * `sync --dry-run` preview, which must predict exactly the same exit.
+ */
+export function lockfileIntegrityCheck(
   lock: Lockfile,
-  resolved: PipelineInput["resolved"],
+  resolved: Pick<PipelineInput["resolved"], "provider">,
   plan: EmbedPlan,
   dim: number,
 ): { message: string; hint: string } | null {

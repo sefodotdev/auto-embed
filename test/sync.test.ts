@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runSync } from "../src/embed/sync.js";
 import { isAutoEmbedError } from "../src/errors.js";
-import { readLockfile } from "../src/lockfile.js";
+import { lockfilePathFor, readLockfile } from "../src/lockfile.js";
 import { manifestPathFor, readManifest } from "../src/manifest.js";
 import { heuristicPlan } from "../src/plan/heuristic.js";
 import { EmbedPlan } from "../src/plan/schema.js";
@@ -56,29 +56,48 @@ const COLLECTION = "handbook";
 interface FakeDb {
   name: string;
   rows: Map<string, string>;
+  /** sourcePath each stored row carries in its metadata, for the orphan scan. */
+  sourcePaths: Map<string, string>;
   ensureCollection: ReturnType<typeof vi.fn>;
   describeCollection: ReturnType<typeof vi.fn>;
   upsert: ReturnType<typeof vi.fn>;
   deleteByIds: ReturnType<typeof vi.fn>;
+  scan: ReturnType<typeof vi.fn>;
   close: ReturnType<typeof vi.fn>;
 }
 
 function installFakes(
-  dim = 4,
+  // Must match MODEL_DIMENSIONS for MODEL: the preview derives a model's
+  // dimension from the same table the real run's provider reads.
+  dim = 1536,
   store?: Map<string, string>,
+  sourcePaths = new Map<string, string>(),
 ): { db: FakeDb; provider: { embed: ReturnType<typeof vi.fn> } } {
   const rows = store ?? new Map<string, string>();
   const db: FakeDb = {
     name: "chroma",
     rows,
+    sourcePaths,
     ensureCollection: vi.fn().mockResolvedValue(undefined),
     describeCollection: vi.fn().mockResolvedValue(null),
-    upsert: vi.fn(async (collection: string, batch: { id: string }[]) => {
-      for (const row of batch) rows.set(row.id, collection);
-    }),
+    upsert: vi.fn(
+      async (collection: string, batch: Array<{ id: string; meta?: Record<string, unknown> }>) => {
+        for (const row of batch) {
+          rows.set(row.id, collection);
+          const sourcePath = row.meta?.sourcePath;
+          if (typeof sourcePath === "string") sourcePaths.set(row.id, sourcePath);
+        }
+      },
+    ),
     deleteByIds: vi.fn(async (_collection: string, ids: string[]) => {
-      for (const id of ids) rows.delete(id);
+      for (const id of ids) {
+        rows.delete(id);
+        sourcePaths.delete(id);
+      }
     }),
+    scan: vi.fn(async () =>
+      [...rows.keys()].map((id) => ({ id, sourcePath: sourcePaths.get(id) })),
+    ),
     close: vi.fn().mockResolvedValue(undefined),
   };
   const provider = {
@@ -144,8 +163,8 @@ describe("runSync", () => {
     expect(await manifestSourcePaths()).toEqual(["a.md", "b.md"]);
 
     await fsp.rm(path.join(tmp, "b.md"));
-    const { db } = installFakes(4, first.db.rows);
-    const report = await runSync(syncInput(["a.md"], { prune: true }));
+    const { db } = installFakes(1536, first.db.rows, first.db.sourcePaths);
+    const report = await runSync(syncInput(["a.md"], { prune: true, scopes: [tmp] }));
 
     expect(report.pruned.map((entry) => entry.sourcePath)).toEqual(["b.md"]);
     expect(report.vectorsDeleted).toBe(bIds.length);
@@ -163,7 +182,7 @@ describe("runSync", () => {
     await writeSource("moved.md", "# New\n\nentirely different content at the new path.\n");
 
     const { db } = installFakes();
-    const report = await runSync(syncInput(["moved.md"], { prune: true }));
+    const report = await runSync(syncInput(["moved.md"], { prune: true, scopes: [tmp] }));
 
     expect(report.sources).toEqual([
       expect.objectContaining({ sourcePath: "moved.md", status: "added" }),
@@ -292,7 +311,7 @@ describe("runSync", () => {
     await writeSource("b.md", "# B\n\nbeta body text that returns one day.\n");
     await runSync(syncInput(["a.md", "b.md"]));
     await fsp.rm(path.join(tmp, "b.md"));
-    await runSync(syncInput(["a.md"], { prune: true }));
+    await runSync(syncInput(["a.md"], { prune: true, scopes: [tmp] }));
 
     // Pruning drops the vectors *and* the lockfile, so the same bytes coming
     // back must re-embed instead of looking up to date.
@@ -424,7 +443,7 @@ describe("runSync", () => {
     await fsp.rm(path.join(tmp, "b.md"));
 
     const { db, provider } = installFakes();
-    const report = await runSync(syncInput(["a.md"], { prune: true, dryRun: true }));
+    const report = await runSync(syncInput(["a.md"], { prune: true, dryRun: true, scopes: [tmp] }));
 
     expect(report.dryRun).toBe(true);
     expect(report.pruned).toEqual([{ sourcePath: "b.md", vectors: bIds.length }]);
@@ -434,4 +453,231 @@ describe("runSync", () => {
     expect(db.deleteByIds).not.toHaveBeenCalled();
     expect(await fsp.readFile(manifestPath, "utf8")).toBe(before);
   });
+  it("refuses to prune a sibling source a subset run does not name", async () => {
+    await writeSource("docs/api/a.md", "# A\n\nalpha body text.\n");
+    await writeSource("docs/guides/b.md", "# B\n\nbeta body text.\n");
+    const first = installFakes();
+    await runSync(syncInput(["docs/api/a.md", "docs/guides/b.md"]));
+    const bIds = await lockIds("docs/guides/b.md");
+
+    const { db } = installFakes(1536, first.db.rows, first.db.sourcePaths);
+    const error = await runSync(
+      syncInput(["docs/api/a.md"], {
+        prune: true,
+        scopes: [path.join(tmp, "docs", "api")],
+      }),
+    ).catch((err) => err);
+
+
+    expect(isAutoEmbedError(error)).toBe(true);
+    expect(error.exitCode).toBe(1);
+    expect(error.message).toMatch(/outside this run's inputs/);
+    expect(error.message).toContain("docs/guides/b.md");
+    expect(error.hint).toMatch(/--prune-all/);
+    expect(db.deleteByIds).not.toHaveBeenCalled();
+    expect(await manifestSourcePaths()).toEqual(["docs/api/a.md", "docs/guides/b.md"]);
+    for (const id of bIds) expect(db.rows.has(id)).toBe(true);
+  });
+
+  it("refuses a subset prune before it embeds anything", async () => {
+    await writeSource("docs/api/a.md", "# A\n\nalpha body text.\n");
+    await writeSource("docs/guides/b.md", "# B\n\nbeta body text.\n");
+    await runSync(syncInput(["docs/api/a.md", "docs/guides/b.md"]));
+    await writeSource("docs/api/a.md", "# A\n\nalpha body rewritten, still about alpha.\n");
+
+    const { db, provider } = installFakes();
+    await expect(
+      runSync(
+        syncInput(["docs/api/a.md"], {
+          prune: true,
+          scopes: [path.join(tmp, "docs", "api")],
+        }),
+      ),
+    ).rejects.toThrow(/outside this run's inputs/);
+
+    expect(provider.embed).not.toHaveBeenCalled();
+    expect(db.upsert).not.toHaveBeenCalled();
+    expect(db.deleteByIds).not.toHaveBeenCalled();
+  });
+
+  it("reconciles the whole collection when --prune-all is set", async () => {
+    await writeSource("docs/api/a.md", "# A\n\nalpha body text.\n");
+    await writeSource("docs/guides/b.md", "# B\n\nbeta body text.\n");
+    const first = installFakes();
+    await runSync(syncInput(["docs/api/a.md", "docs/guides/b.md"]));
+    const bIds = await lockIds("docs/guides/b.md");
+
+    const { db } = installFakes(1536, first.db.rows, first.db.sourcePaths);
+    const report = await runSync(
+      syncInput(["docs/api/a.md"], {
+        prune: true,
+        pruneAll: true,
+        scopes: [path.join(tmp, "docs", "api")],
+      }),
+    );
+
+    expect(report.pruned.map((entry) => entry.sourcePath)).toEqual(["docs/guides/b.md"]);
+    for (const id of bIds) expect(db.rows.has(id)).toBe(false);
+    expect(await manifestSourcePaths()).toEqual(["docs/api/a.md"]);
+  });
+
+  it("predicts the model change refusal in a dry run", async () => {
+    await writeSource("a.md", "# A\n\nalpha body text.\n");
+    await runSync(syncInput(["a.md"]));
+    const manifestPath = manifestPathFor(COLLECTION, "chroma", tmp);
+    const before = await fsp.readFile(manifestPath, "utf8");
+
+    const { provider } = installFakes();
+    const error = await runSync(
+      syncInput([], {
+        dryRun: true,
+        resolved: {
+          provider: "openai",
+          model: "text-embedding-3-large",
+          apiKey: "k",
+          db: "chroma",
+        },
+        files: [
+          {
+            file: "a.md",
+            plan: heuristicPlan({
+              sourcePath: "a.md",
+              embeddingModel: "text-embedding-3-large",
+              db: "chroma",
+              overrides: { collection: COLLECTION, chunkSize: 64, overlap: 0 },
+            }),
+          },
+        ],
+      }),
+    ).catch((err) => err);
+
+    expect(isAutoEmbedError(error)).toBe(true);
+    expect(error.exitCode).toBe(5);
+    expect(error.message).toMatch(/Embedding model changed/);
+    expect(error.message).toMatch(/Would refuse/);
+    expect(provider.embed).not.toHaveBeenCalled();
+    expect(await fsp.readFile(manifestPath, "utf8")).toBe(before);
+  });
+
+  it("predicts a provider-only change in a dry run", async () => {
+    await writeSource("a.md", "# A\n\nalpha body text.\n");
+    await runSync(syncInput(["a.md"]));
+
+    const { provider } = installFakes();
+    const error = await runSync(
+      syncInput(["a.md"], {
+        dryRun: true,
+        resolved: { provider: "local", model: MODEL, apiKey: "", db: "chroma" },
+      }),
+    ).catch((err) => err);
+
+    expect(isAutoEmbedError(error)).toBe(true);
+    expect(error.exitCode).toBe(5);
+    expect(error.message).toMatch(/provider changed/);
+    expect(provider.embed).not.toHaveBeenCalled();
+  });
+
+  it("predicts a dimensions-only change in a dry run", async () => {
+    await writeSource("a.md", "# A\n\nalpha body text.\n");
+    await runSync(syncInput(["a.md"]));
+    const lockPath = lockfilePathFor(path.join(tmp, "a.md"), tmp);
+    const lock = JSON.parse(await fsp.readFile(lockPath, "utf8"));
+    lock.dimensions = 384;
+    await fsp.writeFile(lockPath, JSON.stringify(lock, null, 2));
+
+    const error = await runSync(syncInput(["a.md"], { dryRun: true })).catch((err) => err);
+
+    expect(isAutoEmbedError(error)).toBe(true);
+    expect(error.exitCode).toBe(5);
+    expect(error.message).toMatch(/dimensions changed/);
+  });
+
+  it("does not predict a refusal for a source with no lockfile", async () => {
+    await writeSource("a.md", "# A\n\nalpha body text.\n");
+    const { db, provider } = installFakes();
+    const report = await runSync(syncInput(["a.md"], { dryRun: true }));
+
+    expect(report.sources).toEqual([
+      expect.objectContaining({ sourcePath: "a.md", status: "added", embeddedCount: 1 }),
+    ]);
+    expect(provider.embed).not.toHaveBeenCalled();
+    expect(db.upsert).not.toHaveBeenCalled();
+  });
+
+  it("a dry run re-embeds a source whose lockfile is gone, matching the real run", async () => {
+    await writeSource("a.md", "# A\n\nalpha body text.\n");
+    await runSync(syncInput(["a.md"]));
+    await fsp.rm(lockfilePathFor(path.join(tmp, "a.md"), tmp), { force: true });
+
+    const report = await runSync(syncInput(["a.md"], { dryRun: true }));
+
+    expect(report.sources).toEqual([
+      expect.objectContaining({ sourcePath: "a.md", status: "updated", embeddedCount: 1 }),
+    ]);
+  });
+
+  it("deletes rows no manifest entry claims when --prune-orphans is set", async () => {
+    await writeSource("a.md", "# A\n\nalpha body text.\n");
+    await writeSource("lost.md", "# Lost\n\nthe manifest that recorded me was deleted.\n");
+    const first = installFakes();
+    await runSync(syncInput(["a.md", "lost.md"]));
+    const lostIds = await lockIds("lost.md");
+
+    // The manifest is rebuilt by a later subset run: only a.md is recorded, so
+    // lost.md's rows are named by nothing on disk.
+    await fsp.rm(manifestPathFor(COLLECTION, "chroma", tmp), { force: true });
+    const { db } = installFakes(1536, first.db.rows, first.db.sourcePaths);
+    await runSync(syncInput(["a.md"]));
+    expect(await manifestSourcePaths()).toEqual(["a.md"]);
+
+    const pruneRun = installFakes(1536, db.rows, db.sourcePaths);
+    const report = await runSync(syncInput(["a.md"], { pruneOrphans: true }));
+
+    expect(report.orphans).toEqual([{ sourcePath: "lost.md", vectors: lostIds.length }]);
+    expect(report.orphanVectors).toBe(lostIds.length);
+    // Orphan deletions are counted separately from manifest-attributed ones.
+    expect(report.vectorsDeleted).toBe(0);
+    for (const id of lostIds) expect(pruneRun.db.rows.has(id)).toBe(false);
+    expect((await lockIds("a.md")).every((id) => pruneRun.db.rows.has(id))).toBe(true);
+  });
+
+  it("reports orphaned rows without deleting them in a dry run", async () => {
+    await writeSource("a.md", "# A\n\nalpha body text.\n");
+    await writeSource("lost.md", "# Lost\n\nrows whose manifest entry is gone.\n");
+    const first = installFakes();
+    await runSync(syncInput(["a.md", "lost.md"]));
+    const lostIds = await lockIds("lost.md");
+    await fsp.rm(manifestPathFor(COLLECTION, "chroma", tmp), { force: true });
+    const { db } = installFakes(1536, first.db.rows, first.db.sourcePaths);
+    await runSync(syncInput(["a.md"]));
+
+    const { db: scanDb } = installFakes(1536, db.rows, db.sourcePaths);
+    const before = scanDb.rows.size;
+    const report = await runSync(syncInput(["a.md"], { pruneOrphans: true, dryRun: true }));
+
+    expect(report.dryRun).toBe(true);
+    // The row a.md claims is not an orphan; only the lost source's rows are.
+    expect(report.orphans).toEqual([{ sourcePath: "lost.md", vectors: lostIds.length }]);
+    expect(report.orphanVectors).toBe(lostIds.length);
+    expect(report.vectorsDeleted).toBe(0);
+    expect(scanDb.deleteByIds).not.toHaveBeenCalled();
+    expect(scanDb.rows.size).toBe(before);
+  });
+
+  it("keeps every row a manifest entry claims when pruning orphans", async () => {
+    await writeSource("a.md", "# A\n\nalpha body text.\n");
+    await writeSource("b.md", "# B\n\nbeta body text, retained by its entry.\n");
+    const first = installFakes();
+    await runSync(syncInput(["a.md", "b.md"]));
+    await fsp.rm(path.join(tmp, "b.md"));
+
+    const { db } = installFakes(1536, first.db.rows, first.db.sourcePaths);
+    const report = await runSync(syncInput(["a.md"], { pruneOrphans: true, scopes: [tmp] }));
+
+    expect(report.orphans).toEqual([]);
+    expect(report.orphanVectors).toBe(0);
+    expect(db.deleteByIds).not.toHaveBeenCalled();
+    expect(await manifestSourcePaths()).toEqual(["a.md", "b.md"]);
+  });
 });
+

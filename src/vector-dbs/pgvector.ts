@@ -1,6 +1,6 @@
 import { AutoEmbedError, ExitCode } from "../errors.js";
 import { Embedded } from "../embed/engine.js";
-import { CollectionInfo, VectorDB } from "./types.js";
+import { CollectionInfo, StoredRow, VectorDB } from "./types.js";
 
 interface PgArgs {
   url: string;
@@ -194,6 +194,27 @@ class PgvectorAdapter implements VectorDB {
     } catch (err) {
       throw new AutoEmbedError(
         `pgvector: metadata update failed: ${(err as Error).message}`,
+        ExitCode.VectorDb,
+      );
+    }
+  }
+
+  async scan(collection: string): Promise<readonly StoredRow[]> {
+    const table = quoteIdent(collection);
+    const c = await this.client();
+    try {
+      const result = await c.query(
+        `SELECT id, metadata->>'sourcePath' AS source_path FROM ${table}`,
+      );
+      return result.rows.map((row) => ({
+        id: String(row.id),
+        sourcePath: typeof row.source_path === "string" ? row.source_path : undefined,
+      }));
+    } catch (err) {
+      // A table that was never created holds no rows; anything else is real.
+      if (/does not exist/i.test((err as Error).message ?? "")) return [];
+      throw new AutoEmbedError(
+        `pgvector: failed to scan "${collection}": ${(err as Error).message}`,
         ExitCode.VectorDb,
       );
     }

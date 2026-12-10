@@ -2,7 +2,7 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { expandInputArgs } from "../src/commands/inputs.js";
+import { expandInputArgs, inputScopes } from "../src/commands/inputs.js";
 
 let tmp: string;
 
@@ -97,5 +97,19 @@ describe("expandInputArgs", () => {
         allowEmptyDirectory: true,
       }),
     ).rejects.toThrow(/matched no files/i);
+  });
+});
+
+describe("inputScopes", () => {
+  it("names a glob's static prefix rather than the pattern itself", () => {
+    expect(inputScopes([path.join(tmp, "docs", "**", "*.md")])).toEqual([
+      path.join(tmp, "docs"),
+    ]);
+    expect(inputScopes(["docs/**/*.md"], tmp)).toEqual([path.join(tmp, "docs")]);
+  });
+
+  it("keeps a literal file or directory as its own scope", () => {
+    expect(inputScopes(["docs/a.md"], tmp)).toEqual([path.join(tmp, "docs", "a.md")]);
+    expect(inputScopes(["docs"], tmp)).toEqual([path.join(tmp, "docs")]);
   });
 });

@@ -3,9 +3,15 @@ import path from "node:path";
 import { chunkSource } from "../chunker/index.js";
 import { countTokensSync, primeTokenizer } from "../chunker/tokens.js";
 import { Config } from "../config/index.js";
-import { EmbeddingProviderName, VectorDbName } from "../config/schema.js";
+import { EmbeddingProviderName, MODEL_DIMENSIONS, VectorDbName } from "../config/schema.js";
 import { AutoEmbedError, ExitCode } from "../errors.js";
-import { hashFile, lockfilePathFor, lockfileSourceKey, readLockfile } from "../lockfile.js";
+import {
+  hashFile,
+  lockfilePathFor,
+  lockfileSourceKey,
+  readLegacyLockfile,
+  readLockfile,
+} from "../lockfile.js";
 import {
   CollectionManifest,
   ManifestSource,
@@ -17,7 +23,7 @@ import { parseSource } from "../parsers/index.js";
 import { EmbedPlan, hashPlan } from "../plan/schema.js";
 import { estimateCost } from "../util/cost.js";
 import { resolveVectorDb, VectorDB } from "../vector-dbs/index.js";
-import { runPipeline } from "./pipeline.js";
+import { lockfileIntegrityCheck, runPipeline } from "./pipeline.js";
 
 export interface SyncFileInput {
   file: string;
@@ -39,17 +45,32 @@ export interface SyncInput {
   };
   local?: boolean;
   force?: boolean;
-  /** Delete the vectors of sources that are in the manifest but not in this run. */
+  /**
+   * Delete the vectors of sources that are in the manifest but not in this run.
+   * Only sources inside this run's `scopes` are ever pruned unless `pruneAll`
+   * is set: a subset run must not delete a sibling the operator never named.
+   */
   prune?: boolean;
+  /**
+   * Explicit opt-in to reconcile the **whole collection** against this run, even
+   * the sources its inputs do not name (`--prune-all`). Implies `prune`.
+   */
+  pruneAll?: boolean;
+  /**
+   * Delete rows the manifest does not claim, discovered by scanning the
+   * collection itself (`--prune-orphans`). This is how rows left after a lost or
+   * rebuilt manifest become reachable again, since no id list on disk names them.
+   */
+  pruneOrphans?: boolean;
   dryRun?: boolean;
   overrides?: { batchSize?: number; concurrency?: number };
   signal?: AbortSignal;
   baseDir?: string;
   /**
-   * Absolute paths of the inputs this run named (directories, files). A run with
-   * no sources at all may only prune entries inside them: an empty directory is
-   * a legal "everything here is gone", but a mistyped path must not be read as
-   * "the whole collection is gone".
+   * Absolute paths of the inputs this run named (directories, files). A prune
+   * may only delete a missing source inside one of them: an empty directory is a
+   * legal "everything here is gone", but a mistyped or partial path must not be
+   * read as "the whole collection is gone".
    */
   scopes?: readonly string[];
 }
@@ -83,6 +104,14 @@ export interface SyncReport {
   /** Missing sources whose vectors were (or, in a dry run, would be) deleted. */
   pruned: SyncMissingSource[];
   /**
+   * Rows in the collection that no manifest entry claims, found by scanning the
+   * collection (`--prune-orphans`). `sourcePath` is what the row's own metadata
+   * names, or null when it carries none.
+   */
+  orphans: { sourcePath: string | null; vectors: number }[];
+  /** Rows `--prune-orphans` found (deleted, or would delete in a dry run). */
+  orphanVectors: number;
+  /**
    * Sources that reappeared at another path with identical bytes. Reported
    * only: the manifest keeps both entries until a --prune makes the removal
    * explicit, so no cross-source dedupe ever happens implicitly.
@@ -107,12 +136,13 @@ export interface SyncReport {
  */
 export async function runSync(input: SyncInput): Promise<SyncReport> {
   const baseDir = input.baseDir ?? process.cwd();
+  const prune = Boolean(input.prune || input.pruneAll);
   const previous = await readManifest(input.collection, input.resolved.db, baseDir);
-  if (input.prune && !previous) {
+  if (prune && !previous) {
     throw new AutoEmbedError(
       `No manifest for ${input.resolved.db} collection "${input.collection}"; refusing to prune vectors it cannot attribute.`,
       ExitCode.UserConfig,
-      `Run \`auto-embed sync <paths> --collection ${input.collection}\` once without --prune to record the collection's sources.`,
+      `Run \`auto-embed sync <paths> --collection ${input.collection}\` once without --prune to record the collection's sources, or pass --prune-orphans to delete every row the collection cannot attribute.`,
     );
   }
 
@@ -124,6 +154,22 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
     visited.set(lockfileSourceKey(entry.file, baseDir), entry);
   }
 
+  // Missing sources are known before anything is embedded, so a prune the
+  // operator did not account for is refused before it can spend a cent.
+  const missingPaths = [...known.keys()].filter((sourcePath) => !visited.has(sourcePath)).sort();
+  if (prune && !input.pruneAll) {
+    const uncovered = missingPaths.filter(
+      (sourcePath) => !coveredBy(input.scopes, sourcePath, baseDir),
+    );
+    if (uncovered.length > 0) {
+      throw new AutoEmbedError(
+        `Refusing to prune ${uncovered.length} source${uncovered.length === 1 ? "" : "s"} outside this run's inputs (${previewPaths(uncovered)}).`,
+        ExitCode.UserConfig,
+        `Name the directories that hold them, or pass --prune-all to reconcile the whole collection against this run.`,
+      );
+    }
+  }
+
   const report: SyncReport = {
     collection: input.collection,
     vectorDb: input.resolved.db,
@@ -132,6 +178,8 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
     sources: [],
     missing: [],
     pruned: [],
+    orphans: [],
+    orphanVectors: 0,
     renames: [],
     vectorsDeleted: 0,
     vectorsWouldDelete: 0,
@@ -154,7 +202,15 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
   for (const [sourcePath, { file, plan }] of visited) {
     if (input.dryRun) {
       record(
-        await previewSource({ file, plan, sourcePath, known, force: input.force }),
+        await previewSource({
+          file,
+          plan,
+          sourcePath,
+          known,
+          resolved: input.resolved,
+          baseDir,
+          force: input.force,
+        }),
         plan.embeddingModel,
       );
       continue;
@@ -165,28 +221,8 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
   }
   report.usdSaved = usdKnown ? report.usdSaved : null;
 
-  for (const [sourcePath, source] of known) {
-    if (!visited.has(sourcePath)) {
-      report.missing.push({ sourcePath, vectors: source.chunkIds.length });
-    }
-  }
-  report.missing.sort((a, b) =>
-    a.sourcePath < b.sourcePath ? -1 : a.sourcePath > b.sourcePath ? 1 : 0,
-  );
-
-  if (input.prune && visited.size === 0 && report.missing.length > 0) {
-    const outside = report.missing.filter((entry) => !coveredBy(input.scopes, entry.sourcePath, baseDir));
-    if (outside.length > 0) {
-      const preview = outside
-        .slice(0, 3)
-        .map((entry) => entry.sourcePath)
-        .join(", ");
-      throw new AutoEmbedError(
-        `Refusing to prune ${outside.length} source${outside.length === 1 ? "" : "s"} outside this run's inputs (${preview}${outside.length > 3 ? ", …" : ""}).`,
-        ExitCode.UserConfig,
-        "Name the directory that held them, or re-run without --prune.",
-      );
-    }
+  for (const sourcePath of missingPaths) {
+    report.missing.push({ sourcePath, vectors: known.get(sourcePath)!.chunkIds.length });
   }
 
   // Track what is on disk so an unchanged reconciliation rewrites nothing.
@@ -213,7 +249,7 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
   // record, and writing would drop every source it did not classify.
   if (!input.dryRun) await persist([...visitedEntries, ...missingEntries]);
 
-  if (input.prune && missingEntries.length > 0) {
+  if (prune && missingEntries.length > 0) {
     // Never delete a row another retained source still claims, even if a
     // hand-edited manifest listed the same ID twice.
     const retained = new Set(visitedEntries.flatMap((entry) => entry.chunkIds));
@@ -258,6 +294,46 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
         }
       } finally {
         await db?.close?.();
+      }
+    }
+  }
+
+  if (input.pruneOrphans) {
+    // The manifest only knows the sources it recorded. Rows a rebuilt or
+    // half-failed sync left behind are named by no entry, so the collection
+    // itself is the only place that can attest to them.
+    //
+    // What counts as claimed is the manifest this run leaves behind. A dry run
+    // leaves the current one in place and creates no rows, so its claims are the
+    // entries already on disk — not the (empty) preview results.
+    const prunedPaths = new Set(report.pruned.map((entry) => entry.sourcePath));
+    const claimed = new Set<string>();
+    if (input.dryRun) {
+      for (const entry of previous?.sources ?? []) {
+        if (prunedPaths.has(entry.sourcePath)) continue;
+        for (const id of entry.chunkIds) claimed.add(id);
+      }
+    } else {
+      for (const entry of visitedEntries) for (const id of entry.chunkIds) claimed.add(id);
+      for (const entry of missingEntries) {
+        if (prunedPaths.has(entry.sourcePath)) continue;
+        for (const id of entry.chunkIds) claimed.add(id);
+      }
+    }
+    const orphans = await scanOrphans(input, claimed);
+    report.orphans = orphans.groups;
+    report.orphanVectors = orphans.ids.length;
+    if (!input.dryRun && orphans.ids.length > 0) {
+      const db = await resolveVectorDb({
+        db: input.resolved.db,
+        config: input.config,
+        env: input.env ?? process.env,
+        local: input.local,
+      });
+      try {
+        await db.deleteByIds(input.collection, orphans.ids);
+      } finally {
+        await db.close?.();
       }
     }
   }
@@ -387,16 +463,24 @@ function staleVectorIds(
 
 /**
  * Dry run: chunk and hash exactly as a real run would, then predict the same
- * classification without touching a provider, a vector DB, or the manifest.
+ * classification — including the integrity refusals `runPipeline` would raise —
+ * without touching a provider, a vector DB, or the manifest.
+ *
+ * The refusals are decided from the *lockfile*, exactly like the real run: a
+ * preview keyed off the manifest alone would call a changed model `updated`
+ * while the real run exits `5`, and would not compare provider or dimensions
+ * at all.
  */
 async function previewSource(args: {
   file: string;
   plan: EmbedPlan;
   sourcePath: string;
   known: Map<string, ManifestSource>;
+  resolved: SyncInput["resolved"];
+  baseDir: string;
   force?: boolean;
 }): Promise<SyncSourceResult> {
-  const { file, plan, sourcePath, known, force } = args;
+  const { file, plan, sourcePath, known, resolved, baseDir, force } = args;
   await primeTokenizer();
   const source = await parseSource(file);
   const ids: string[] = [];
@@ -409,7 +493,43 @@ async function previewSource(args: {
   const planHash = hashPlan(plan);
   const prior = known.get(sourcePath);
 
-  if (force) {
+  // The pipeline reads the lockfile first and re-targets when it names another
+  // collection, so the preview must see the same starting state or it reports
+  // "unchanged" for a run that would embed every chunk.
+  const lock = await readLockfile(file, baseDir);
+  const legacyLock = lock ? null : await readLegacyLockfile(file, baseDir);
+  const previous = lock ?? legacyLock;
+  const retarget = Boolean(
+    previous && (previous.collection !== plan.collection || previous.vectorDb !== resolved.db),
+  );
+  const forced = Boolean(force || retarget);
+
+  if (previous && !forced) {
+    const dim = MODEL_DIMENSIONS[plan.embeddingModel] ?? previous.dimensions;
+    const issue = lockfileIntegrityCheck(previous, resolved, plan, dim);
+    if (issue) {
+      throw new AutoEmbedError(
+        `Would refuse: ${issue.message}`,
+        ExitCode.Integrity,
+        issue.hint,
+      );
+    }
+  }
+
+  if (!previous) {
+    // No lockfile to reuse: the real run embeds every chunk even when a stale
+    // manifest still lists this source as current.
+    return {
+      sourcePath,
+      status: prior ? "updated" : "added",
+      chunkCount: ids.length,
+      embeddedCount: ids.length,
+      vectorsDeleted: staleVectorIds(prior, ids, known).length,
+      tokensReused: 0,
+    };
+  }
+
+  if (forced) {
     // A forced run re-embeds every chunk, so a preview must not claim any
     // savings it would not deliver.
     return {
@@ -423,41 +543,78 @@ async function previewSource(args: {
     };
   }
 
-  if (!prior) {
-    return {
-      sourcePath,
-      status: "added",
-      chunkCount: ids.length,
-      embeddedCount: ids.length,
-      vectorsDeleted: 0,
-      tokensReused: 0,
-    };
-  }
-
-  const priorIds = new Set(prior.chunkIds);
+  // What the real run's pipeline compares: the lockfile's chunk set, not the
+  // manifest's, is what makes a run a zero-call no-op.
+  const lockedIds = new Set(previous.chunks.map((chunk) => chunk.id));
   let kept = 0;
   let reused = 0;
   ids.forEach((id, index) => {
-    if (!priorIds.has(id)) return;
+    if (!lockedIds.has(id)) return;
     kept += 1;
     reused += tokens[index] ?? 0;
   });
   const unchanged =
-    prior.sourceHash === sourceHash &&
-    prior.planHash === planHash &&
-    prior.embeddingModel === plan.embeddingModel &&
+    previous.sourceHash === sourceHash &&
+    previous.planHash === planHash &&
     kept === ids.length &&
-    kept === prior.chunkIds.length;
+    kept === previous.chunks.length;
   if (unchanged) reused = tokens.reduce((sum, count) => sum + count, 0);
   return {
     sourcePath,
-    status: unchanged ? "unchanged" : "updated",
+    status: unchanged ? "unchanged" : prior ? "updated" : "added",
     chunkCount: ids.length,
-    embeddedCount: ids.length - kept,
+    embeddedCount: unchanged ? 0 : ids.length - kept,
     // The real run deletes exactly these; a preview has to count them too.
     vectorsDeleted: unchanged ? 0 : staleVectorIds(prior, ids, known).length,
     tokensReused: reused,
   };
+}
+
+/**
+ * Rows in the collection that no manifest entry claims. The collection's own
+ * `sourcePath` metadata is the only record of them once their manifest is gone,
+ * so grouping by it is what lets the summary say which sources are affected.
+ */
+async function scanOrphans(
+  input: SyncInput,
+  claimed: ReadonlySet<string>,
+): Promise<{ ids: string[]; groups: { sourcePath: string | null; vectors: number }[] }> {
+  const db = await resolveVectorDb({
+    db: input.resolved.db,
+    config: input.config,
+    env: input.env ?? process.env,
+    local: input.local,
+  });
+  try {
+    if (typeof db.scan !== "function") {
+      throw new AutoEmbedError(
+        `Cannot enumerate rows in a ${input.resolved.db} collection; --prune-orphans cannot find what to delete.`,
+        ExitCode.UserConfig,
+        "Drop and re-sync the collection, or use a vector DB whose adapter can list rows.",
+      );
+    }
+    const rows = await db.scan(input.collection);
+    const ids: string[] = [];
+    const bySource = new Map<string | null, number>();
+    for (const row of rows) {
+      if (claimed.has(row.id)) continue;
+      ids.push(row.id);
+      const key = row.sourcePath ?? null;
+      bySource.set(key, (bySource.get(key) ?? 0) + 1);
+    }
+    const groups = [...bySource.entries()]
+      .map(([sourcePath, vectors]) => ({ sourcePath, vectors }))
+      .sort((a, b) => (a.sourcePath ?? "\uffff").localeCompare(b.sourcePath ?? "\uffff"));
+    return { ids, groups };
+  } finally {
+    await db.close?.();
+  }
+}
+
+/** A few source paths plus a count, for a refusal that must stay readable. */
+function previewPaths(paths: readonly string[]): string {
+  const shown = paths.slice(0, 3).join(", ");
+  return paths.length > 3 ? `${shown}, … (${paths.length} total)` : shown;
 }
 
 function coveredBy(

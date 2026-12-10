@@ -121,7 +121,15 @@ try {
   assert.match(unmatched.stderr, /matched no files/i);
 
   const syncHelp = run(["sync", "--help"]).stdout;
-  for (const flag of ["--collection", "--prune", "--dry-run", "--force", "--batch-size"]) {
+  for (const flag of [
+    "--collection",
+    "--prune",
+    "--prune-all",
+    "--prune-orphans",
+    "--dry-run",
+    "--force",
+    "--batch-size",
+  ]) {
     assert.match(syncHelp, new RegExp(flag.replace("-", "\\-")));
   }
 

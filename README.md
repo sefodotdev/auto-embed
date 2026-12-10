@@ -170,7 +170,7 @@ What each target accepts, as enforced by `src/vector-dbs/naming.ts`:
 | `--show-chunks` | off | Write every would-be chunk to a text file; embed nothing. |
 | `--out-vectors <path>` | none | Also atomically write ordered vectors to one JSONL file for inspection. |
 
-`sync` adds `--prune` (delete the vectors of sources no longer in this run), and requires exactly one collection for the whole run.
+`sync` adds `--prune` (delete the vectors of sources this run's inputs cover but no longer find), `--prune-all` (reconcile the whole collection against this run), and `--prune-orphans` (delete rows no manifest entry claims), and requires exactly one collection for the whole run.
 
 Run `auto-embed embed --help` or `auto-embed sync --help` for the complete list.
 
@@ -255,11 +255,14 @@ auto-embed sync ./docs --collection handbook --prune --dry-run
 How reconciliation works:
 
 - Each run records one entry per source in `.auto-embed/manifests/`, keyed by collection **and** vector DB: the cwd-relative path, content hash, plan hash, chunk IDs, embedding model, and dimensions.
-- A source in the manifest that this run did not visit is reported as missing. With `--prune` its vectors are deleted; without it they are left alone.
+- A source in the manifest that this run did not visit is reported as missing. With `--prune` its vectors are deleted when this run's inputs cover it, and without `--prune` they are always left alone.
+- `--prune` is bounded by the inputs you named. A missing source outside them is never deleted, and a run whose inputs do not cover **every** missing source is refused (exit code `1`) with the uncovered paths named, before it embeds anything — so `sync ./docs/api --prune` cannot quietly wipe `docs/guides/*`. To reconcile the whole collection against a subset on purpose, add `--prune-all`.
 - An input directory that is now empty still reconciles, so deleting a collection's last document and re-running `sync <dir> --prune` removes it. A path that does not exist, or a glob that matches nothing, is still an error.
 - `--prune` deletes exactly the chunk IDs the entry owns, and only after every upsert in this run has succeeded. It never deletes a row it cannot attribute to an entry, and it refuses to run when no manifest exists (exit code `1`) rather than guessing.
 - A source that disappears from one path and appears at another with identical bytes is reported as a likely rename. Nothing is merged: the old entry survives until a `--prune` removes it like any other missing source.
-- The run ends with a summary line: added, updated, unchanged, removed, vectors deleted, and the estimated USD that reusing unchanged chunks avoided.
+- `--prune-orphans` deletes rows no manifest entry claims, found by scanning the collection's own `sourcePath` metadata: the recovery path when a manifest was deleted or a failed run left rows behind that `--prune` can no longer reach.
+- `--dry-run` applies the same per-source checks as the real run, so a model, provider or dimension change is reported as a refusal (exit `5`) instead of a preview the real run would not deliver.
+- The run ends with a summary line: added, updated, unchanged, removed, orphaned rows pruned, vectors deleted, and the estimated USD that reusing unchanged chunks avoided.
 
 `sync` writes the same `.auto-embed/*.lock.json` lockfiles as `embed`, so a second `sync` over an unchanged tree makes zero provider calls. `--force` re-embeds every chunk, which is what you need after changing the embedding model for an existing collection.
 

@@ -6,7 +6,15 @@ export function buildSyncCommand(): Command {
     .description("Ingest inputs into one collection, then reconcile it against its manifest")
     .argument("<inputs...>", "files, globs, or directories the collection should hold")
     .option("--collection <name>", "collection / index / table to sync")
-    .option("--prune", "delete vectors of sources that are no longer in this run")
+    .option("--prune", "delete vectors of sources this run covers but no longer finds")
+    .option(
+      "--prune-all",
+      "with --prune, also delete sources this run's inputs do not name (reconcile the whole collection)",
+    )
+    .option(
+      "--prune-orphans",
+      "delete rows the manifest does not claim, found by scanning the collection",
+    )
     .option("--dry-run", "report what would change; embed and delete nothing")
     .option("--provider <name>", "openai | google | voyage | cohere | local")
     .option("--model <id>", "embedding model override")

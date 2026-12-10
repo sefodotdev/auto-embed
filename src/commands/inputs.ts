@@ -78,6 +78,19 @@ export async function expandInputArgs(
   return [...resolved].sort(comparePaths);
 }
 
+/**
+ * The absolute path tree each argument accounts for, used to decide whether a
+ * prune may delete a manifest source. A literal path is its own scope; a glob
+ * accounts for the directory its static prefix names, so `docs/**\/*.md` covers
+ * everything under `docs/` and not the literal string with asterisks in it.
+ */
+export function inputScopes(inputs: readonly string[], cwd: string = process.cwd()): string[] {
+  return inputs.map((input) => {
+    if (isGlobPattern(input)) return globTarget(input, cwd).cwd;
+    return path.resolve(cwd, input);
+  });
+}
+
 function globTarget(input: string, cwd: string): { cwd: string; pattern: string } {
   const normalized = normalizeGlobPattern(input);
   const segments = normalized.split("/");
