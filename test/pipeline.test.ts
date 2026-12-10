@@ -933,7 +933,6 @@ describe("runPipeline", () => {
       overrides: { collection: "docs" },
     });
     vi.resetModules();
-    let staleJobPath = "";
     {
       const { runPipeline } = await setupPipelineWithFakes(4, { dbName: "pgvector" });
       const outcome = await runPipeline({
@@ -958,7 +957,7 @@ describe("runPipeline", () => {
         targetChunkIds: [chunkIds[chunkIds.length - 1]!],
         removedChunkIds: [],
       };
-      staleJobPath = jobManifestPathFor(spec, process.cwd());
+      const staleJobPath = jobManifestPathFor(spec, process.cwd());
       await fsp.mkdir(path.dirname(staleJobPath), { recursive: true });
       await fsp.writeFile(
         staleJobPath,
