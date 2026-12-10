@@ -18,12 +18,27 @@ one re-embed (see Breaking).
   reconciles one collection against a durable manifest at
   `.auto-embed/manifests/<vector-db>-<hash>.manifest.json`. It reports each source
   as added, updated, unchanged or missing, and `--prune` deletes the vectors of a
-  source that is in the manifest but no longer in the run. `--dry-run` counts what
-  a real run would add, update, re-embed and delete without embedding, deleting or
-  writing a manifest. A first `--prune` run without a manifest refuses instead of
+  source this run covers that no longer exists. Prune is bounded by the inputs the
+  run named — a missing source outside them is never deleted, and a run that would
+  have to decide about one is refused (exit `1`) before it embeds anything;
+  `--prune-all` is the explicit opt-in for reconciling the whole collection.
+  `--dry-run` counts what a real run would add, update, re-embed and delete
+  without embedding, deleting or writing a manifest. It reads the lockfile the
+  pipeline reads, so it reports a re-embed when the lockfile names another
+  collection or vector DB (a source synced to A and then to B previews as
+  `updated` under A, matching the real run) and predicts the integrity refusal
+  (exit `5`) the real run would hit instead of reporting the source as merely
+  `updated`. A first `--prune` run without a manifest refuses instead of
   guessing, a run with no collection name refuses, and an existing empty directory
   is a legal sync source so the last deleted document can still be pruned. See
   [`docs/sync.md`](./docs/sync.md).
+- **`--prune-orphans`.** Deleting a manifest leaves its vectors behind, unnamed by
+  anything on disk. This scans the collection, keeps every row the resulting
+  manifest claims and deletes the rest, reporting them grouped by source path.
+  Chunk metadata carries its `sourcePath` for exactly this. Adapters gained an
+  optional `scan`: paged for Chroma, native for pgvector, scroll/payload for
+  Qdrant, `listPaginated` + `fetch` for Pinecone, and a clear refusal on an adapter
+  that cannot enumerate.
 - **Per-vector-DB collection-name validation at plan time.** Chroma, pgvector,
   Pinecone and Qdrant each accept a different name grammar. An explicit
   `--collection` is now checked against the selected DB's real rule — length,
@@ -40,12 +55,20 @@ one re-embed (see Breaking).
   of `CHUNKER_VERSION`, the source's cwd-relative path, a structural locator and
   the chunk text (plus an in-block ordinal when one structural unit splits into
   several chunks). The structural locator is the heading breadcrumb for
-  markdown/html/docx, the page for PDF, the JSON path for structured documents and
-  the row/line for CSV/JSONL; unstructured sources fall back to a single `block`
-  locator. The absolute source path and the document-wide chunk index are gone
-  from the hash. Inserting a markdown section re-embeds that section instead of
-  everything after it, reordering sections costs zero provider calls, and the same
-  bytes at a different checkout path produce the same IDs.
+  markdown/html/docx, the page for PDF and the JSON path for structured documents;
+  unstructured sources fall back to a single `block` locator. The absolute source
+  path and the document-wide chunk index are gone from the hash. Inserting a
+  markdown section re-embeds that section instead of everything after it,
+  reordering sections costs zero provider calls, and the same bytes at a different
+  checkout path produce the same IDs.
+- **CSV rows and JSONL lines are content-addressed too.** A record has no
+  structure beyond itself, so it now contributes the constant `record` locator and
+  is identified by its text plus the ordinal that separates byte-identical copies.
+  Inserting a record above others no longer re-embeds the whole file; the row and
+  line numbers stay in chunk metadata for display and `--show-chunks` only. A
+  duplicate pair is inherently interchangeable — deleting one leaves the survivor
+  wearing the removed record's ID — but the bytes and vectors are identical, so
+  nothing is re-embedded.
 - **Lockfiles are keyed by the cwd-relative source path** and persist that relative
   path, so a moved checkout or a fresh clone with the same layout keeps its
   idempotency state. A lockfile written under the old absolute-path name is read
@@ -58,13 +81,32 @@ one re-embed (see Breaking).
 - **Retained rows get their shifted metadata refreshed in place.** The vector-DB
   interface gains an optional `updateMetadata`, implemented for pgvector, Chroma,
   Qdrant and Pinecone; a retained chunk whose position metadata moved is updated
-  without paying for an embedding, and re-embedded on adapters that cannot.
+  without paying for an embedding, and re-embedded on adapters that cannot. Chroma
+  validates every write against the server's `max_batch_size`, so a refresh
+  covering a whole document is sent in chunks.
+- **A row that lost a metadata key is replaced, not merged over.** Chroma, Qdrant
+  and Pinecone merge payload keys on upsert and update, so a key a new plan no
+  longer emits would survive on the stored row and disagree with the lockfile.
+  Such a row is now deleted and re-upserted, and the lockfile records a `pending`
+  list of IDs whose payload is mid-replacement so a run that dies between the
+  delete and the upsert re-embeds instead of reporting the chunk unchanged. The
+  "up to date" fast path refuses while a replacement is outstanding.
 - **`fastembed` moved from 2.1.x to `^3.0.0`.** fastembed 2.1.x downloaded model
   tarballs from `storage.googleapis.com/qdrant-fastembed`, which now returns 403
   AccessDenied; `--local` died with `TAR_BAD_ARCHIVE` on a fresh install. fastembed
   3.0.0 pulls the ONNX weights from the Hugging Face hub instead. A model-load
   failure is now an `AutoEmbedError` naming the model and pointing at the network,
   `HF_ENDPOINT` and the cache directory, instead of a raw archive error.
+- **The `--local` model cache is user-level, not per working directory.** Weights
+  now live in one directory shared by every project — `$XDG_CACHE_HOME/auto-embed`
+  (or `~/.cache/auto-embed`), or `$HF_HOME/auto-embed` when you already manage
+  Hugging Face models through `HF_HOME`, with `AUTO_EMBED_CACHE_DIR` overriding
+  both. Previously each working directory downloaded its own copy, so a second cwd
+  paid ~65 MB again. Six local models are now registered rather than one:
+  `BAAI/bge-small-en-v1.5`, `BAAI/bge-base-en-v1.5`, `BAAI/bge-small-en`,
+  `BAAI/bge-base-en`, `sentence-transformers/all-MiniLM-L6-v2` and
+  `intfloat/multilingual-e5-large`, with dimensions read from fastembed's own
+  model metadata.
 - **`--plan <file>` honours an explicit `--collection`.** A saved plan used to
   replace `--collection` silently; the CLI flag now wins, is validated like every
   other explicit name, and a value that only came from stored config defaults no
@@ -95,13 +137,33 @@ one re-embed (see Breaking).
 - **Derived names legal on the target DB.** `deriveCollectionName` no longer emits names
   like `h.md` (too short for Chroma) or `my-doc` (illegal in pgvector); derived
   names are normalised per target before validation.
+- **Embedding into a different collection actually writes the rows.** A lockfile is
+  keyed by source, not by target, so a run pointed at a new collection treated the
+  old lock's chunks as already present: it refreshed metadata for rows that
+  collection did not hold, wrote a lockfile claiming them, and a later run
+  returned up-to-date with an empty collection. A run whose lockfile names another
+  collection or vector DB now re-embeds every chunk and replaces the destination's
+  rows. Retirement and `pending` are derived only when the lock's target matches
+  the run's, so a stale key in another collection can no longer delete a row here.
+- **A pruned source's lockfile is dropped with its vectors**, so re-adding the file
+  re-embeds instead of trusting state whose rows were just deleted; and a
+  checkpoint whose job has been deleted no longer lets a resumed run skip a row
+  that no longer exists. The job checkpoint key includes `CHUNKER_VERSION`, so a
+  run cannot adopt another chunker version's pending work.
 
 ### Breaking
 
-- **`CHUNKER_VERSION` 5 → 6 invalidates every existing lockfile.** The first run
+- **`CHUNKER_VERSION` 5 → 7 invalidates every existing lockfile.** `1.2.x` keyed
+  lockfiles at version `5`; this release keys them at `7` (6 with the
+  content-addressed IDs, 7 with content-addressed CSV/JSONL records). The first run
   after upgrading re-embeds each file once and deletes the superseded rows after
   the replacements land; subsequent runs are incremental again. This is a one-time
-  cost, not a permanent regression.
+  cost, not a permanent regression. The automatic cleanup of the old rows happens
+  only when the upgrade runs from the checkout's original path: the legacy lockfile
+  name is derived from the **absolute** source path, so a checkout moved before
+  upgrading does not find it, has no old chunk IDs to retire, and leaves the
+  `1.2.x` rows in the collection for you to delete by hand (or remove by pointing
+  `--prune-orphans` at it).
 - **`--yes` / `-y` is removed** from `embed` and `sync`. It was parsed but never
   read — the CLI is already non-interactive in pipes and CI — so passing it is now
   an unknown-option error.
