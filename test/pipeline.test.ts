@@ -908,6 +908,82 @@ describe("runPipeline", () => {
     }
   });
 
+  it("re-embeds a row a retargeted delete removed, on a retry of an older plan", async () => {
+    const file = path.join(tmp, "doc.md");
+    await fsp.writeFile(
+      file,
+      "# Guide\n\n## Alpha\n\nKubernetes schedules containers in a cluster.\n\n## Beta\n\nPostgres indexes rows in a heap.\n",
+    );
+    const resolved = { provider: "openai" as const, model: "fake-model", apiKey: "k", db: "chroma" as const };
+    const first = "Kubernetes schedules containers in a cluster.";
+    const second = "Postgres indexes rows in a heap.";
+
+    // The source is locked into one collection.
+    {
+      const { runPipeline } = await setupPipelineWithFakes();
+      await runPipeline({ file, config: {}, env: {}, resolved, overrides: { collection: "first" } });
+    }
+
+    // Plan 1 targets another collection and checkpoints the first record, then
+    // fails on the second: its job manifest survives, still listing that record.
+    {
+      vi.resetModules();
+      const { runPipeline, db } = await setupPipelineWithFakes();
+      // The first record commits and is checkpointed; the second is rejected.
+      let call = 0;
+      db.upsert.mockImplementation(async (collection: string, rows: Embedded[]) => {
+        call += 1;
+        if (call > 1) throw new Error("db rejected beta");
+        for (const row of rows) db.stored.set(row.id, { ...row.meta });
+      });
+      await expect(
+        runPipeline({
+          file,
+          config: {},
+          env: {},
+          resolved,
+          overrides: { collection: "second", batchSize: 1, concurrency: 1 },
+        }),
+      ).rejects.toThrow(/db rejected beta/);
+    }
+
+    // Plan 2 targets the same collection with different metadata: it deletes that
+    // record before its upsert, and the upsert is rejected, so the row is gone.
+    {
+      vi.resetModules();
+      const { runPipeline, db } = await setupPipelineWithFakes();
+      const rows = new Map<string, Record<string, unknown>>();
+      for (const id of (await readLockfile(file))!.chunks.map((c) => c.id)) rows.set(id, {});
+      db.upsert.mockRejectedValueOnce(new Error("db rejected the replacement"));
+      await expect(
+        runPipeline({
+          file,
+          config: {},
+          env: {},
+          resolved,
+          overrides: { collection: "second", metadata: { tag: "x" }, batchSize: 1, concurrency: 1 },
+        }),
+      ).rejects.toThrow(/db rejected the replacement/);
+    }
+
+    // Plan 1 retries. Its checkpoint must not still list the deleted row, or this
+    // run skips it and writes a lockfile naming a vector that is not there.
+    vi.resetModules();
+    const { runPipeline, provider, db } = await setupPipelineWithFakes();
+    await runPipeline({
+      file,
+      config: {},
+      env: {},
+      resolved,
+      overrides: { collection: "second", batchSize: 1, concurrency: 1 },
+    });
+
+    const embedded = provider.embed.mock.calls.flatMap((call) => call[0] as string[]);
+    expect(embedded.some((text) => text.includes(first))).toBe(true);
+    expect(embedded.some((text) => text.includes(second))).toBe(true);
+    expect(db.stored.size).toBeGreaterThanOrEqual(2);
+  });
+
   it("re-embeds retained chunks when the adapter cannot refresh metadata", async () => {
     const file = path.join(tmp, "guide.md");
     const sections = Array.from(

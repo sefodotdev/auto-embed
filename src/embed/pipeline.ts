@@ -347,6 +347,12 @@ export async function runPipeline(input: PipelineInput): Promise<PipelineOutcome
             // row has to go before the replacement lands. The lockfile already
             // stopped vouching for these IDs above, so an interrupted commit
             // costs a re-embed and never a silently missing row.
+            //
+            // Forgetting first is what makes that true for a *retarget* too: a
+            // job from an earlier plan still lists these IDs as written, and its
+            // retry would otherwise skip a row this commit deleted and publish a
+            // lockfile naming a vector that is gone.
+            await forgetCompletedChunks(input.file, replace);
             await db.deleteByIds(plan.collection, replace);
           }
           await db.upsert(plan.collection, rows);
