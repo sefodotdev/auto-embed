@@ -52,6 +52,8 @@ const DEFAULT_WAIT_MS = 30 * 60_000;
 const DEFAULT_STALE_MS = 120_000;
 const DEFAULT_POLL_MS = 250;
 const DEFAULT_HEARTBEAT_MS = 30_000;
+/** A reclamation gate older than this was left by a reclaimer that died inside it. */
+const RECLAIM_GATE_MS = 10_000;
 const UNWRITABLE_CACHE_CODES = new Set(["EACCES", "EPERM", "EROFS", "ENOTDIR"]);
 
 export function modelCacheBookkeepingPaths(
@@ -108,19 +110,68 @@ async function lockIsStale(lockPath: string, staleMs: number): Promise<boolean> 
 }
 
 /**
- * Move the lock aside atomically and delete it. rename() lets exactly one waiter
- * win a stale lock, so two of them cannot both decide to take it over and delete
- * the fresh lock a third process just created.
+ * Single-writer gate for lock reclamation. Reclaiming has to happen somewhere,
+ * and a bare "is it stale? then delete it" is not atomic: a waiter that judged
+ * the lock stale before the previous reclaimer installed a fresh one would move
+ * and delete that fresh lock, putting two processes back into fastembed's
+ * `.part` files together. So only the holder of `<lock>.reclaim` may inspect and
+ * delete the lock, and it re-checks staleness itself while holding it.
  */
-async function breakLock(lockPath: string): Promise<boolean> {
-  const aside = `${lockPath}.stale-${process.pid}-${randomUUID().slice(0, 8)}`;
+async function tryClaimReclaimGate(lockPath: string, token: string): Promise<boolean> {
+  const gatePath = `${lockPath}.reclaim`;
+  let handle;
   try {
-    await fsp.rename(lockPath, aside);
-  } catch {
+    handle = await fsp.open(gatePath, "wx");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "EEXIST") return false;
+    // A reclaimer killed inside the gate would block reclamation forever. The
+    // critical section is a handful of syscalls, so an old gate is abandoned.
+    try {
+      const stat = await fsp.stat(gatePath);
+      if (Date.now() - stat.mtimeMs > RECLAIM_GATE_MS) await fsp.rm(gatePath, { force: true });
+    } catch {
+      // vanished; just retry on the next poll
+    }
     return false;
   }
-  await fsp.rm(aside, { force: true });
+  try {
+    await handle.writeFile(JSON.stringify({ pid: process.pid, token }));
+  } finally {
+    await handle.close();
+  }
   return true;
+}
+
+async function releaseReclaimGate(lockPath: string): Promise<void> {
+  await fsp.rm(`${lockPath}.reclaim`, { force: true });
+}
+
+/**
+ * Take over a lock that has been judged stale. The staleness verdict is redone
+ * under the gate, so a lock that was replaced between the caller's check and
+ * this call is left alone. With `onlyToken`, the lock is replaced only if it is
+ * still the exact one the caller saw, which is how the bounded-wait takeover
+ * avoids evicting a different, healthy holder.
+ */
+async function reclaimLock(
+  lockPath: string,
+  token: string,
+  opts: { staleMs: number; onlyToken?: string },
+): Promise<boolean> {
+  if (!(await tryClaimReclaimGate(lockPath, token))) return false;
+  try {
+    const holder = await readHolder(lockPath);
+    if (!holder) {
+      // Created but not yet written, or removed under us. Leave it to its owner.
+      return false;
+    }
+    if (opts.onlyToken !== undefined && holder.token !== opts.onlyToken) return false;
+    if (opts.onlyToken === undefined && !(await lockIsStale(lockPath, opts.staleMs))) return false;
+    await fsp.rm(lockPath, { force: true });
+    return true;
+  } finally {
+    await releaseReclaimGate(lockPath);
+  }
 }
 
 async function tryCreateLock(lockPath: string, token: string): Promise<boolean> {
@@ -196,8 +247,8 @@ export async function acquireModelCacheLock(
     }
 
     if (await lockIsStale(lockPath, staleMs)) {
-      if (await breakLock(lockPath)) reclaimed = true;
-      else await sleep(pollMs); // someone else reclaimed it first; do not spin
+      if (await reclaimLock(lockPath, token, { staleMs })) reclaimed = true;
+      else await sleep(pollMs); // another waiter holds the gate or the lock moved on
       continue; // either way, try to create it again
     }
 
@@ -212,7 +263,7 @@ export async function acquireModelCacheLock(
         `model download lock ${lockPath} has been held for over ${Math.round(waitMs / 1000)}s ` +
           `(pid ${holder?.pid ?? "unknown"}); taking it over`,
       );
-      await breakLock(lockPath);
+      await reclaimLock(lockPath, token, { staleMs, onlyToken: holder?.token });
       deadline = Date.now() + waitMs;
       continue;
     }

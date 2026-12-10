@@ -111,12 +111,16 @@ describe("model cache lock", () => {
     const old = new Date(Date.now() - 10 * 60_000);
     await fsp.utimes(paths().lockPath, old, old);
 
-    const acquired = await Promise.race([
-      acquireModelCacheLock(cacheDir, KEY, { pollMs: 5, staleMs: 1_000, waitMs: 30_000 }),
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), 100)),
-    ]);
-    expect(acquired).toBeNull();
+    // Long enough to see the waiter park, short enough to finish the test with
+    // the bounded-wait takeover once the heartbeat window alone would have
+    // declared it stale (staleMs is 1s here).
+    const pending = acquireModelCacheLock(cacheDir, KEY, { pollMs: 5, staleMs: 1_000, waitMs: 300 });
+    await new Promise((resolve) => setTimeout(resolve, 100));
     expect(await readLock()).toMatchObject({ token: "live" });
+
+    const lock = await pending;
+    expect(await readLock()).not.toMatchObject({ token: "live" });
+    await lock.release();
   });
 
   it("takes over a lock from another host once its heartbeat goes quiet", async () => {
@@ -132,6 +136,67 @@ describe("model cache lock", () => {
     expect(await readLock()).toMatchObject({ pid: process.pid });
     expect(await readLock()).not.toMatchObject({ token: "remote" });
     await lock.release();
+  });
+
+  it("does not evict a lock while another waiter holds the reclamation gate", async () => {
+    await fsp.mkdir(path.dirname(paths().lockPath), { recursive: true });
+    await fsp.writeFile(
+      paths().lockPath,
+      JSON.stringify({ pid: 4_000_000, host: os.hostname(), token: "dead", startedAt: new Date().toISOString() }),
+    );
+    // Another waiter is inside the gate, about to install its own lock.
+    await fsp.writeFile(`${paths().lockPath}.reclaim`, JSON.stringify({ pid: process.pid, token: "other" }));
+
+    const pending = acquireModelCacheLock(cacheDir, KEY, { pollMs: 5, waitMs: 60_000 });
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    // Parked on the gate: the dead lock is still there and untouched.
+    expect(await readLock()).toMatchObject({ token: "dead" });
+
+    await fsp.rm(`${paths().lockPath}.reclaim`, { force: true });
+    const lock = await pending;
+    expect(await readLock()).toMatchObject({ pid: process.pid });
+    await lock.release();
+  });
+
+  it("clears a reclamation gate abandoned by a reclaimer that died inside it", async () => {
+    await fsp.mkdir(path.dirname(paths().lockPath), { recursive: true });
+    await fsp.writeFile(
+      paths().lockPath,
+      JSON.stringify({ pid: 4_000_000, host: os.hostname(), token: "dead", startedAt: new Date().toISOString() }),
+    );
+    const gate = `${paths().lockPath}.reclaim`;
+    await fsp.writeFile(gate, JSON.stringify({ pid: 4_000_000, token: "dead-reclaimer" }));
+    const old = new Date(Date.now() - 60 * 60_000);
+    await fsp.utimes(gate, old, old);
+
+    const lock = await acquireModelCacheLock(cacheDir, KEY, { pollMs: 5, waitMs: 5_000 });
+    expect(await readLock()).toMatchObject({ pid: process.pid });
+    await expect(fsp.stat(gate)).rejects.toThrow(/ENOENT/);
+    await lock.release();
+  });
+
+  it("never lets two waiters through when several observe the same dead lock at once", async () => {
+    await fsp.mkdir(path.dirname(paths().lockPath), { recursive: true });
+    await fsp.writeFile(
+      paths().lockPath,
+      JSON.stringify({ pid: 4_000_000, host: os.hostname(), token: "dead", startedAt: new Date().toISOString() }),
+    );
+
+    let holders = 0;
+    let peak = 0;
+    const tasks = Array.from({ length: 8 }, () =>
+      acquireModelCacheLock(cacheDir, KEY, { pollMs: 1, waitMs: 10_000 }).then(async (lock) => {
+        holders += 1;
+        peak = Math.max(peak, holders);
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        holders -= 1;
+        await lock.release();
+      }),
+    );
+
+    await Promise.all(tasks);
+    expect(peak).toBe(1);
+    await expect(fsp.stat(paths().lockPath)).rejects.toThrow(/ENOENT/);
   });
 
   it("takes over a live lock once the bounded wait expires", async () => {
