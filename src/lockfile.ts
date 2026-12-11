@@ -79,6 +79,11 @@ export const LockfileSchema = z.object({
   // the refresh and cleared by the run that completes, so a run that dies
   // mid-refresh cannot leave the up-to-date check blessing stale payloads.
   pendingRefresh: z.array(z.string().length(16)).optional(),
+  // Retractions a version 1 lockfile recorded. Version 1 named no destination,
+  // so its record says "this row was meant to go" without saying *where* — it is
+  // carried forward as evidence and is never a delete authorization here. Absent
+  // means none, which is every lockfile written by a 2.x build.
+  legacyPending: z.array(z.string().length(16)).optional(),
   timestamp: z.string().datetime(),
 });
 export type Lockfile = z.infer<typeof LockfileSchema>;
@@ -148,7 +153,18 @@ function invalidLockfile(lockPath: string, reason: string): AutoEmbedError {
  * mid-replacement on this source while this one reads it.
  */
 function upgradeLockfileV1(lock: LockfileV1): Lockfile {
-  return { ...lock, version: 2, target: undefined, pendingRefresh: [] };
+  // A version 1 `pending` is a retraction with no destination attached, so it
+  // moves to `legacyPending`: `pending` means "this destination's unfinished
+  // delete", and only a record that came from this destination may authorize
+  // one.
+  return {
+    ...lock,
+    version: 2,
+    target: undefined,
+    pending: [],
+    legacyPending: lock.pending ?? [],
+    pendingRefresh: [],
+  };
 }
 
 async function parseLockfileAt(lockPath: string): Promise<Lockfile | null> {

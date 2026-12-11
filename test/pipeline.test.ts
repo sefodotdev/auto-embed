@@ -1612,7 +1612,7 @@ describe("runPipeline", () => {
       expect((await readLockfile(file))!.target).toBe(targetFingerprint(db as unknown as VectorDB));
     });
 
-    it("carries a version 1 retraction forward when it publishes version 2", async () => {
+    it("never turns a version 1 retraction into a delete on another destination", async () => {
       const file = path.join(tmp, "v1-pending.md");
       await fsp.writeFile(file, twoSections);
       const retracted = "ffffffffffffffff";
@@ -1623,10 +1623,11 @@ describe("runPipeline", () => {
           config: {},
           env: {},
           resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+          overrides: { collection: "docs" },
         });
         const lock = (await readLockfile(file))!;
-        // A 1.x lock whose delete was recorded but never confirmed: the row may
-        // still be in the collection, and this run cannot delete on its word.
+        // A 1.x lock whose delete was recorded but never confirmed. It names no
+        // destination, so this says only that the row was meant to go.
         await writeLockfile({
           ...lock,
           version: 1 as unknown as 2,
@@ -1634,22 +1635,32 @@ describe("runPipeline", () => {
           pending: [retracted],
         });
       }
-      await fsp.writeFile(file, oneSection);
 
+      // The next run targets another collection, where a row with that ID is
+      // live: a retraction of unknown origin must not delete it.
+      const stored = new Map<string, Record<string, unknown>>([[retracted, { sourcePath: "x" }]]);
       vi.resetModules();
-      const { runPipeline } = await setupPipelineWithFakes(4, { identity: "srv:8000" });
+      const { runPipeline, db } = await setupPipelineWithFakes(4, {
+        identity: "srv:8000",
+        stored,
+      });
       await runPipeline({
         file,
         config: {},
         env: {},
         resolved: { provider: "openai", model: "fake-model", apiKey: "k", db: "chroma" },
+        overrides: { collection: "other" },
       });
 
       const lock = (await readLockfile(file))!;
       expect(lock.version).toBe(2);
-      // Replacing the lockfile must not erase the only record that this row was
-      // meant to go: it is not in the chunk set, so no later run would notice.
-      expect(lock.pending).toEqual([retracted]);
+      expect(lock.pending ?? []).toEqual([]);
+      // Carried as a record, dropped from the authorization.
+      expect(lock.legacyPending).toEqual([retracted]);
+      expect(stored.has(retracted)).toBe(true);
+      for (const call of db.deleteByIds.mock.calls) {
+        expect(call[1] as string[]).not.toContain(retracted);
+      }
     });
 
     it("re-embeds a version 1 lockfile rather than trust a destination it cannot name", async () => {

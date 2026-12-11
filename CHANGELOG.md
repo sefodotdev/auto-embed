@@ -15,9 +15,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   parsing it with a schema that would drop the fields it carries. A version 1
   lockfile is migrated in memory; its `pending` keeps its meaning, and because it
   names no server, the first run over it re-embeds the source once rather than
-  trusting a destination it cannot identify — and a retraction that v1 lockfile
-  still recorded is carried into the version 2 file, because the row it names may
-  exist and nothing in that run deleted it.
+  trusting a destination it cannot identify. A retraction that v1 lockfile still
+  recorded — which names no destination — is carried into the version 2 file as
+  `legacyPending`: it is kept as a record of a delete that never landed and never
+  authorizes one, so `pending` stays reserved for this destination's own
+  unfinished work.
 - **One run per source.** The pipeline holds an exclusive lease at
   `.auto-embed/<source id>.run.lock.<n>` for the whole run, so two invocations
   over one source can no longer interleave: the second waits for the first to

@@ -234,7 +234,7 @@ describe("lockfile version contract", () => {
     expect(smuggledIntoV1.success && "pendingRefresh" in smuggledIntoV1.data).toBe(false);
   });
 
-  it("migrates a v1 lockfile in memory and keeps its pending intent", async () => {
+  it("migrates a v1 lockfile in memory and keeps its pending intent as a record", async () => {
     const source = path.join(tmp, "input.txt");
     const v1 = {
       version: 1,
@@ -257,7 +257,11 @@ describe("lockfile version contract", () => {
 
     const read = await readLockfile(source, tmp);
     expect(read?.version).toBe(2);
-    expect(read?.pending).toEqual(["fedcba9876543210"]);
+    // The retraction is kept, but where a version 1 lockfile cannot say which
+    // destination it belongs to: `pending` authorizes a delete here and
+    // `legacyPending` is only evidence.
+    expect(read?.pending).toEqual([]);
+    expect(read?.legacyPending).toEqual(["fedcba9876543210"]);
     expect(read?.pendingRefresh).toEqual([]);
     // No destination was recorded, so none is invented: absent means unknown.
     expect(read?.target).toBeUndefined();
