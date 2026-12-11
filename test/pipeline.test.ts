@@ -1615,7 +1615,10 @@ describe("runPipeline", () => {
     it("never turns a version 1 retraction into a delete on another destination", async () => {
       const file = path.join(tmp, "v1-pending.md");
       await fsp.writeFile(file, twoSections);
-      const retracted = "ffffffffffffffff";
+      // An ID the new plan *does* emit: the migration must still keep the
+      // retraction, because a row with that ID on the old destination is not
+      // proved gone by writing one here.
+      const retracted = "0123456789abcdef";
       {
         const { runPipeline } = await setupPipelineWithFakes();
         await runPipeline({
@@ -1639,6 +1642,8 @@ describe("runPipeline", () => {
       // The next run targets another collection, where a row with that ID is
       // live: a retraction of unknown origin must not delete it.
       const stored = new Map<string, Record<string, unknown>>([[retracted, { sourcePath: "x" }]]);
+      // The ID is in this plan's chunk set, so a filter on "the new plan emits
+      // it" would drop the record and the row would look accounted for.
       vi.resetModules();
       const { runPipeline, db } = await setupPipelineWithFakes(4, {
         identity: "srv:8000",

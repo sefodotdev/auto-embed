@@ -19,7 +19,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   recorded — which names no destination — is carried into the version 2 file as
   `legacyPending`: it is kept as a record of a delete that never landed and never
   authorizes one, so `pending` stays reserved for this destination's own
-  unfinished work.
+  unfinished work. Nothing a run does retires an entry, because writing a row
+  here says nothing about the row it named elsewhere; `--prune-orphans` finds
+  those rows and an operator can clear the record.
 - **One run per source.** The pipeline holds an exclusive lease at
   `.auto-embed/<source id>.run.lock.<n>` for the whole run, so two invocations
   over one source can no longer interleave: the second waits for the first to
@@ -29,9 +31,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   longer than that window is not reclaimed out from under itself. Ownership is
   checked before every batch write and once after it, so a holder that loses the
   lease stops without recording or publishing that batch. The exception left is a
-  holder suspended past the expiry with a write already in flight: the store
-  mutation it was sending can land, and the post-batch check limits the damage to
-  that mutation — it cannot checkpoint it or publish on top of its successor.
+  holder suspended past the expiry: a store mutation it had already sent, or
+  dispatches in the moment before its next ownership check, can land. Ownership is
+  asserted before each mutation and again after it, so it can neither checkpoint
+  nor publish over its successor, and no adapter offers a conditional write that
+  would close the gap.
   The one window left needs a holder suspended past the remote expiry with a
   write already in flight; no adapter offers a conditional write to fence it, and
   a re-run with `--force` rewrites the rows.
