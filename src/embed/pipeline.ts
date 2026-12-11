@@ -463,6 +463,10 @@ async function runPipelineLocked(input: PipelineInput, runLock: RunLock): Promis
             await forgetCompletedChunks(input.file, replace);
             await db.deleteByIds(plan.collection, replace);
           }
+          // The deletes above and the upsert below are separate calls: ownership
+          // is re-checked between them so a holder resumed after a takeover does
+          // not dispatch another mutation.
+          await runLock.assertHeld();
           await db.upsert(plan.collection, rows);
           // The batch may have been in flight when a successor reclaimed this
           // run's lease (a holder suspended past the remote expiry). The write
@@ -536,10 +540,10 @@ async function runPipelineLocked(input: PipelineInput, runLock: RunLock): Promis
       // was re-embedded or refreshed in place.
       chunks: chunks.map((c) => ({ id: c.id, meta: c.meta })),
       pending: [],
-      // Chunks this plan still emits are replaced by this run, so their
-      // retraction is complete; one it no longer emits may still have a row
-      // somewhere this run cannot name, so the record travels on.
-      legacyPending: [...legacyRetractions].filter((id) => !newIdSet.has(id)),
+      // Carried whole. Writing this row on this destination says nothing about
+      // the destination the retraction was recorded for, so no entry here is
+      // ever proved complete by this run.
+      legacyPending: [...legacyRetractions],
       // This run carried out every refresh it recorded above, so the intent no
       // longer describes an unfinished write.
       pendingRefresh: [],

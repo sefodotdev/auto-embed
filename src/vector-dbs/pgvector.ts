@@ -73,6 +73,10 @@ function parseConnectionString(url: string): Record<string, unknown> | null {
  * environment and `process.env` have to resolve the same way here.
  */
 function resolveDestination(url: string, env: NodeJS.ProcessEnv): PgDestination | null {
+  // `pg` reads the process environment for whatever the URL omits, so a caller
+  // that injected only some variables must inherit the rest rather than have
+  // them replaced by platform defaults.
+  env = { ...process.env, ...env };
   const parsed = parseConnectionString(url);
   if (!parsed) return null;
   // No trimming: a socket directory may end in whitespace, and the path is
