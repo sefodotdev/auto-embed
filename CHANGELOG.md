@@ -50,24 +50,26 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   refresh. `--prune` and `--prune-orphans` now drop a lockfile only when it names
   this collection on this server; a foreign one is kept, and the orphan sweep
   says so instead of staying silent.
-- A destination is fingerprinted by the host as written. Only case and the
+- A destination is fingerprinted by the host as written: only case and the
   brackets around an IPv6 literal are folded, because only the resolver knows
   where `localhost` lands — it may answer `::1`, where a second listener on the
   same port serves another database. Folding any spelling into another would let
   a run report that destination up to date and write nothing; respelling a host
-  instead re-embeds once. A pgvector destination is resolved the way `pg` resolves
-  it — the URL's user, port and database, then `PGUSER`, `PGPORT` and
-  `PGDATABASE`, then the platform user — and the role is part of it, because
-  unqualified table names resolve through `search_path`, which starts at
-  `"$user"`. A `user` or `dbname` in the URL's query wins over the authority and
-  `PGOPTIONS` joins `options` as namespace-selecting, while session parameters
-  that move neither the connection nor the namespace (`application_name`,
-  timeouts) stay out, so changing one is not a destination move. The connection is
-  opened with that same resolution, so an adapter given a particular environment
-  fingerprints and writes the same table.
+  instead re-embeds once. A pgvector destination is resolved with `pg`'s own
+  parser and then `pg`'s defaults (`PGUSER`, `PGDATABASE`, `PGPORT`, `PGHOST`,
+  `PGOPTIONS`, then `USER`/`USERNAME` and the platform account), so a query
+  `user`/`port`, a `socket:` URL and an encoded database name all fingerprint as
+  the driver reads them; the path names the database and `?dbname=` does not
+  override it. The role is part of the identity because unqualified table names
+  resolve through `search_path`, which starts at `"$user"`, and the connection is
+  opened from that same resolution, so an adapter given a particular environment
+  cannot fingerprint one destination and write another.
 - A source whose rows a sweep or a prune deleted no longer keeps a checkpoint
   claiming them: a retried run embeds them again instead of resuming past rows
-  that are gone.
+  that are gone. A sweep deletes rows by the id the adapter stored them under —
+  never by a re-derived one — and counts only what it actually removed, so
+  `--prune-orphans` no longer reports a source it skipped for its lease. Rows
+  that belong to no source at all are deleted too, by either kind of id.
 - The run-lock epoch floor is written on the first acquisition too, so a
   directory that has just been created can never issue epoch `1` twice.
 - A prune takes each source's lease *before* it deletes anything — the same lease

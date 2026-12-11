@@ -74,15 +74,19 @@ describe("targetIdentity", () => {
   });
 
   it("folds pgvector's query-based addressing into the identity", () => {
-    // `pg` honours `?host=` over the authority, so these are different servers.
+    // `pg` honours `?host=` over the authority, so these are different servers —
+    // and the query host is what the identity addresses.
     expect(
       createPgvectorAdapter({ url: "postgres://db/vectors?host=other" }).targetIdentity?.(),
     ).not.toBe(createPgvectorAdapter({ url: "postgres://db/vectors" }).targetIdentity?.());
+    expect(
+      createPgvectorAdapter({ url: "postgres://db/vectors?host=other" }).targetIdentity?.(),
+    ).toContain("@other:");
     // A query password is a credential and never appears.
     const withPassword = createPgvectorAdapter({
       url: "postgres://db/vectors?host=other&password=hunter2",
     }).targetIdentity?.();
-    expect(withPassword).toContain("host=other");
+    expect(withPassword).toContain("@other:");
     expect(withPassword).not.toContain("hunter2");
   });
 
@@ -221,6 +225,41 @@ describe("targetFingerprint", () => {
     ).toBe(
       createPgvectorAdapter({ url: "postgres://db/vectors?options=-c%20search_path=one", env: {} })
         .targetIdentity?.(),
+    );
+  });
+
+  it("takes the socket form and the encoded database name from pg's parser", () => {
+    // A `socket:` URL names its database with `db=`, and the parser keeps `%2F`
+    // in a TCP path rather than decoding it: both are part of the destination.
+    expect(
+      createPgvectorAdapter({ url: "socket:/var/run/pgsql?db=one", env: {} }).targetIdentity?.(),
+    ).not.toBe(
+      createPgvectorAdapter({ url: "socket:/var/run/pgsql?db=two", env: {} }).targetIdentity?.(),
+    );
+    expect(
+      createPgvectorAdapter({ url: "postgres://db/a%2Fb", env: {} }).targetIdentity?.(),
+    ).not.toBe(
+      createPgvectorAdapter({ url: "postgres://db/a/b", env: {} }).targetIdentity?.(),
+    );
+    // A path is the database; `?dbname=` does not override it.
+    expect(
+      createPgvectorAdapter({ url: "postgres://db/vectors?dbname=other", env: {} }).targetIdentity?.(),
+    ).toBe(
+      createPgvectorAdapter({ url: "postgres://db/vectors", env: {} }).targetIdentity?.(),
+    );
+  });
+
+  it("lets a query port and PGHOST pick the destination", () => {
+    // The parser gives `?port=` precedence over the authority, and falls back to
+    // PGHOST when the URL names no host.
+    expect(
+      createPgvectorAdapter({ url: "postgres://u@db:5432/vectors?port=5433", env: {} })
+        .targetIdentity?.(),
+    ).toContain(":5433/");
+    expect(
+      createPgvectorAdapter({ url: "postgres:///vectors", env: { PGHOST: "one" } }).targetIdentity?.(),
+    ).not.toBe(
+      createPgvectorAdapter({ url: "postgres:///vectors", env: { PGHOST: "two" } }).targetIdentity?.(),
     );
   });
 

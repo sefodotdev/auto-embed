@@ -1089,6 +1089,25 @@ describe("runSync", () => {
     expect(report.vectorsWouldDelete).toBe(bIds.length);
     expect(db.deleteByIds).not.toHaveBeenCalled();
   });
+  it("deletes an unattributed row that carries an ordinary id", async () => {
+    await writeSource("a.md", "# A\n\nalpha body text.\n");
+    const first = installFakes();
+    await runSync(syncInput(["a.md"]));
+
+    // A row the collection holds with no source path and a chunk-shaped id: it
+    // belongs to no group a lockfile could speak for, and it still has to go.
+    const stray = "0123456789abcdef";
+    const rows = new Map(first.db.rows);
+    rows.set(stray, COLLECTION);
+    const { db } = installFakes(1536, rows, first.db.sourcePaths);
+    const report = await runSync(syncInput(["a.md"], { pruneOrphans: true }));
+
+    expect(report.orphanVectors).toBe(1);
+    expect(report.orphans).toEqual([{ sourcePath: null, vectors: 1 }]);
+    expect(db.deleteByIds).toHaveBeenCalledWith(COLLECTION, [stray]);
+    expect(db.rows.has(stray)).toBe(false);
+  });
+
   it("deletes a foreign row by the adapter's own id, never a re-derived one", async () => {
     await writeSource("a.md", "# A\n\nalpha body text.\n");
     const first = installFakes();

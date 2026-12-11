@@ -308,9 +308,14 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
           // for rows this run removed. Taking it first means a source another
           // run is working on is left alone entirely.
           // A lease it cannot take leaves both the rows and the record alone.
-          const lease = await acquireRunLock(candidate.source.sourcePath, LEASE_WAIT).catch(
-            () => null,
-          );
+          // The lease is taken at the *resolved* path, which is the one the
+          // publisher leases: a stored key is relative to the base directory,
+          // and leasing it relative to the working directory would take a
+          // different lock and delete rows under the publisher.
+          const lease = await acquireRunLock(path.resolve(baseDir, candidate.source.sourcePath), {
+            ...LEASE_WAIT,
+            signal: input.signal,
+          }).catch(() => null);
           if (!lease) {
             log.warn(
               `${candidate.source.sourcePath}: another run holds its lease; leaving its rows and lockfile in place for this prune.`,
@@ -318,6 +323,7 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
             continue;
           }
           try {
+            input.signal?.throwIfAborted();
             if (candidate.ids.length > 0) {
               db ??= await resolveVectorDb({
                 db: input.resolved.db,
@@ -343,9 +349,13 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
             // lockfile for another destination is that destination's record —
             // and possibly its only record of an interrupted refresh — so it
             // stays.
-            if (dropLocks.get(candidate.source.sourcePath)) {
-              await unlinkLockfile(candidate.source.sourcePath, input, runTarget, baseDir);
-            }
+            //
+            // The decision is taken here, under the lease, and not from the
+            // preflight: a source that was missing then can have been restored
+            // and published since, and a lockfile that survives this delete
+            // would vouch for rows that are gone. The preflight keeps its own
+            // job — refusing an unreadable lockfile before anything is deleted.
+            await unlinkLockfile(candidate.source.sourcePath, input, runTarget, baseDir);
             await persist(
               [...visitedEntries, ...missingEntries.filter((e) => !pruned.has(e.sourcePath))],
             );
@@ -383,6 +393,8 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
       for (const id of entry.chunkIds) prunedIds.add(id);
     }
     const orphans = await scanOrphans(input, claimed, prunedIds);
+    const sweptGroups: Array<{ sourcePath: string | null; vectors: number }> = [];
+    let sweptVectors = 0;
     report.orphans = orphans.groups.map(({ sourcePath, vectors }) => ({ sourcePath, vectors }));
     report.orphanVectors = orphans.ids.length + orphans.nativeIds.length;
     const orphanCount = report.orphanVectors;
@@ -401,37 +413,48 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
         // whose lease cannot be taken is skipped whole — its rows stay, and so
         // does its record.
         for (const group of orphans.groups) {
-          if (group.sourcePath === null) continue;
-          const lease = await acquireRunLock(group.sourcePath, LEASE_WAIT).catch(() => null);
-          if (!lease) {
+          const lease =
+            group.sourcePath === null
+              ? null
+              : await acquireRunLock(path.resolve(baseDir, group.sourcePath), {
+                  ...LEASE_WAIT,
+                  signal: input.signal,
+                }).catch(() => null);
+          if (group.sourcePath !== null && !lease) {
             log.warn(
               `${group.sourcePath}: another run holds its lease; leaving its rows and lockfile in place for this sweep.`,
             );
             continue;
           }
           try {
-            await db.deleteByIds(input.collection, group.ids);
-            // Whatever checkpoint vouched for a swept row is dropped with it: a
-            // later run of that source would otherwise resume past a row this
-            // sweep removed and publish a lockfile certifying it.
-            await forgetCompletedChunks(path.resolve(baseDir, group.sourcePath), group.ids);
-            // A source whose rows were all deleted still has a lockfile claiming
-            // them. Left in place, the source would come back as "up to date" and
-            // be recorded in the manifest without a single upsert; dropping it
-            // makes a later re-add re-embed, exactly as a pruned source does.
-            // Only a lockfile whose whole chunk set went is dropped: a source
-            // still present can have a stray unclaimed row without losing its
-            // resumable state.
-            //
-            // A lockfile is keyed by source, not by destination, so it is only
-            // this run's to drop when it describes this collection on this
-            // server: the same source synced elsewhere can hold the same chunk
-            // IDs, and its lockfile — including any refresh intent it carries —
-            // must survive a prune that never touched its rows.
+            input.signal?.throwIfAborted();
+            if (group.ids.length > 0) await db.deleteByIds(input.collection, group.ids);
+            if (group.nativeIds.length > 0) {
+              if (typeof db.deleteNativeIds !== "function") {
+                throw new AutoEmbedError(
+                  `Cannot delete ${group.nativeIds.length} ${input.resolved.db} row${group.nativeIds.length === 1 ? "" : "s"} stored under the adapter's own ids.`,
+                  ExitCode.VectorDb,
+                  "Drop and re-sync the collection instead of pruning orphans.",
+                );
+              }
+              await db.deleteNativeIds(input.collection, group.nativeIds);
+            }
+            sweptGroups.push({ sourcePath: group.sourcePath, vectors: group.vectors });
+            if (group.ids.length > 0 || group.nativeIds.length > 0) {
+              sweptVectors += group.ids.length + group.nativeIds.length;
+            }
+            if (group.sourcePath === null) continue;
+            // The lockfile goes before the checkpoint cleanup: a cleanup that
+            // fails must not leave a clean lockfile vouching for these rows,
+            // because a later sweep cannot rediscover them.
             const lock = await readLockfile(path.resolve(baseDir, group.sourcePath), baseDir);
-            if (!lock || lock.chunks.length === 0) continue;
-            if (!lock.chunks.every((chunk) => group.ids.includes(chunk.id))) continue;
-            if (!lockBelongsTo(lock, input, orphanTarget)) {
+            const swept = new Set(group.ids);
+            if (
+              lock &&
+              lock.chunks.length > 0 &&
+              lock.chunks.every((chunk) => swept.has(chunk.id)) &&
+              !lockBelongsTo(lock, input, orphanTarget)
+            ) {
               // Its rows are gone here, but the lockfile names another
               // destination: if that destination is this server under a name this
               // build cannot prove equivalent, the lockfile now vouches for rows
@@ -440,26 +463,25 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
               log.warn(
                 `${group.sourcePath}: rows were deleted here, but its lockfile names another destination (${lock.target}); leaving it in place. If that is this server under another name, re-ingest the source with --force — that re-embeds it here and rewrites the lockfile for this destination. Otherwise delete ${lockfilePathFor(group.sourcePath, baseDir)} once you have confirmed what it points at.`,
               );
-              continue;
+            } else if (lock) {
+              await unlinkLockfile(group.sourcePath, input, orphanTarget, baseDir);
             }
-            await unlinkLockfile(group.sourcePath, input, orphanTarget, baseDir);
+            // Whatever checkpoint vouched for a swept row is dropped with it: a
+            // later run of that source would otherwise resume past a row this
+            // sweep removed and publish a lockfile certifying it.
+            await forgetCompletedChunks(path.resolve(baseDir, group.sourcePath), group.ids);
           } finally {
-            await lease.release();
+            await lease?.release();
           }
-        }
-        if (orphans.nativeIds.length > 0) {
-          if (typeof db.deleteNativeIds !== "function") {
-            throw new AutoEmbedError(
-              `Cannot delete ${orphans.nativeIds.length} ${input.resolved.db} row${orphans.nativeIds.length === 1 ? "" : "s"} stored under the adapter's own ids.`,
-              ExitCode.VectorDb,
-              "Drop and re-sync the collection instead of pruning orphans.",
-            );
-          }
-          await db.deleteNativeIds(input.collection, orphans.nativeIds);
         }
       } finally {
         await db.close?.();
       }
+      // The report says what was deleted, not what was found: a group skipped
+      // for its lease is still there, and counting it would print a removal that
+      // did not happen.
+      report.orphans = sweptGroups;
+      report.orphanVectors = sweptVectors;
     }
   }
 
@@ -810,7 +832,12 @@ async function scanOrphans(
   ids: string[];
   /** Rows the adapter stored under its own id; deleted by that id, not a chunk id. */
   nativeIds: Array<string | number>;
-  groups: { sourcePath: string | null; vectors: number; ids: string[] }[];
+  groups: {
+    sourcePath: string | null;
+    vectors: number;
+    ids: string[];
+    nativeIds: Array<string | number>;
+  }[];
 }> {
   const db = await resolveVectorDb({
     db: input.resolved.db,
@@ -829,18 +856,30 @@ async function scanOrphans(
     const rows = await db.scan(input.collection);
     const ids: string[] = [];
     const nativeIds: Array<string | number> = [];
-    const bySource = new Map<string | null, string[]>();
+    const bySource = new Map<string | null, { ids: string[]; nativeIds: Array<string | number> }>();
     for (const row of rows) {
       if (claimed.has(row.id) || excluded.has(row.id)) continue;
-      if (row.nativeId !== undefined) nativeIds.push(row.nativeId);
-      else ids.push(row.id);
       const key = row.sourcePath ?? null;
-      const group = bySource.get(key) ?? [];
-      group.push(row.id);
+      const group = bySource.get(key) ?? { ids: [], nativeIds: [] };
+      // A row the adapter stores under its own id is deleted by that id, never by
+      // the string this build would have chosen for it: Qdrant remaps a string
+      // into a different native id, so passing it to `deleteByIds` would target a
+      // row that does not exist while the real one stays.
+      if (row.nativeId !== undefined) {
+        nativeIds.push(row.nativeId);
+        group.nativeIds.push(row.nativeId);
+      } else {
+        ids.push(row.id);
+        group.ids.push(row.id);
+      }
       bySource.set(key, group);
     }
-    const groups = [...bySource.entries()]
-      .map(([sourcePath, groupIds]) => ({ sourcePath, vectors: groupIds.length, ids: groupIds }))
+    const groups = [...bySource.entries()].map(([sourcePath, group]) => ({
+      sourcePath,
+      vectors: group.ids.length + group.nativeIds.length,
+      ids: group.ids,
+      nativeIds: group.nativeIds,
+    }))
       .sort((a, b) => (a.sourcePath ?? "\uffff").localeCompare(b.sourcePath ?? "\uffff"));
     return { ids, nativeIds, groups };
   } finally {
