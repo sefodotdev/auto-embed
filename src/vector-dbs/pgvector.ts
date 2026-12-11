@@ -43,17 +43,26 @@ interface PgDestination extends Record<string, unknown> {
   options: string;
 }
 
-/** `pg`'s own parser, loaded synchronously: `pg` installs it beside itself. */
+/**
+ * `pg`'s own parser, loaded synchronously. It is looked up from the application
+ * first (the usual hoisted layout) and then relative to the installed `pg`, which
+ * is where a package manager that nests it leaves it.
+ */
 function parseConnectionString(url: string): Record<string, unknown> | null {
-  try {
-    const require = createRequire(import.meta.url);
-    const mod = require("pg-connection-string") as { parse?: (input: string) => unknown };
-    return typeof mod.parse === "function"
-      ? (mod.parse(url) as Record<string, unknown>)
-      : null;
-  } catch {
-    return null;
+  const require = createRequire(import.meta.url);
+  const candidates: Array<() => string> = [
+    () => require.resolve("pg-connection-string"),
+    () => createRequire(require.resolve("pg")).resolve("pg-connection-string"),
+  ];
+  for (const resolve of candidates) {
+    try {
+      const mod = require(resolve()) as { parse?: (input: string) => unknown };
+      if (typeof mod.parse === "function") return mod.parse(url) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
   }
+  return null;
 }
 
 /**
@@ -81,7 +90,10 @@ function resolveDestination(url: string, env: NodeJS.ProcessEnv): PgDestination 
     // The parser already decided the database (path, `socket:` `db=`, `%2F`
     // preserved); only an absent one falls back, and `pg` uses the user then.
     database: first(parsed.database as string, env.PGDATABASE, user),
-    port: first(parsed.port as string, env.PGPORT, "5432"),
+    // One numeric port for the fingerprint and the client: `PGPORT=05432` and
+    // `PGPORT=5432` reach the same server, and a leading zero must not look
+    // like a destination move.
+    port: String(Number(first(parsed.port as string, env.PGPORT, "5432")) || 5432),
     host: first(parsed.host as string, env.PGHOST, "localhost"),
     options: first(parsed.options as string, env.PGOPTIONS),
   };
@@ -158,7 +170,7 @@ class PgvectorAdapter implements VectorDB {
     const options = destination.options
       ? `?${new URLSearchParams({ options: destination.options }).toString()}`
       : "";
-    return `postgres://${at}${canonicalHost(destination.host)}:${destination.port}/${destination.database}${options}`;
+    return `postgres://${at}${canonicalHost(destination.host)}:${destination.port}/${encodeURIComponent(destination.database)}${options}`;
   }
 
   private async client(): Promise<PgClientLike> {

@@ -324,6 +324,10 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
           }
           try {
             input.signal?.throwIfAborted();
+            // Ownership, not just cancellation: a lease reclaimed as stale (a
+            // false positive only possible across hosts) means another run may
+            // already hold this source, and its delete must not be ours to send.
+            await lease.assertHeld();
             if (candidate.ids.length > 0) {
               db ??= await resolveVectorDb({
                 db: input.resolved.db,
@@ -333,10 +337,6 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
               });
               await db.deleteByIds(input.collection, candidate.ids);
               report.vectorsDeleted += candidate.ids.length;
-              // A checkpoint that still lists a deleted row makes a later run
-              // skip it: the row was written, then removed here, and the resume
-              // would neither embed it again nor notice it is gone.
-              await forgetCompletedChunks(candidate.source.sourcePath, candidate.ids);
             }
             pruned.add(candidate.source.sourcePath);
             report.pruned.push({
@@ -356,6 +356,18 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
             // would vouch for rows that are gone. The preflight keeps its own
             // job — refusing an unreadable lockfile before anything is deleted.
             await unlinkLockfile(candidate.source.sourcePath, input, runTarget, baseDir);
+            if (candidate.ids.length > 0) {
+              // A checkpoint that still lists a deleted row makes a later run
+              // skip it: the row was written, then removed here, and the resume
+              // would neither embed it again nor notice it is gone. It runs
+              // after the unlink so a cleanup failure cannot leave a clean
+              // lockfile vouching for those rows.
+              await forgetCompletedChunks(
+                path.resolve(baseDir, candidate.source.sourcePath),
+                candidate.ids,
+                { baseDir },
+              );
+            }
             await persist(
               [...visitedEntries, ...missingEntries.filter((e) => !pruned.has(e.sourcePath))],
             );
@@ -393,6 +405,10 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
       for (const id of entry.chunkIds) prunedIds.add(id);
     }
     const orphans = await scanOrphans(input, claimed, prunedIds);
+    const previousClaimed = new Set<string>();
+    for (const source of previous?.sources ?? []) {
+      for (const id of source.chunkIds) previousClaimed.add(id);
+    }
     const sweptGroups: Array<{ sourcePath: string | null; vectors: number }> = [];
     let sweptVectors = 0;
     report.orphans = orphans.groups.map(({ sourcePath, vectors }) => ({ sourcePath, vectors }));
@@ -428,6 +444,24 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
           }
           try {
             input.signal?.throwIfAborted();
+            await lease?.assertHeld();
+            // The scan predates the lease: a run that finished while this one
+            // waited may have published a manifest claiming these rows, and the
+            // lease makes that claim current rather than the scan.
+            if (group.sourcePath !== null && (await claimsAnyRow(input, baseDir, previousClaimed, group))) {
+              log.warn(
+                `${group.sourcePath}: its manifest now claims these rows; leaving them in place for this sweep.`,
+              );
+              continue;
+            }
+            if (group.sourcePath !== null && group.ids.length > 0) {
+              // Forgetting first is the safe direction: a checkpoint that
+              // outlives its row makes a resume skip a chunk that is gone,
+              // while one cleared too early only costs an embedding.
+              await forgetCompletedChunks(path.resolve(baseDir, group.sourcePath), group.ids, {
+                baseDir,
+              });
+            }
             if (group.ids.length > 0) await db.deleteByIds(input.collection, group.ids);
             if (group.nativeIds.length > 0) {
               if (typeof db.deleteNativeIds !== "function") {
@@ -449,27 +483,24 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
             // because a later sweep cannot rediscover them.
             const lock = await readLockfile(path.resolve(baseDir, group.sourcePath), baseDir);
             const swept = new Set(group.ids);
-            if (
-              lock &&
-              lock.chunks.length > 0 &&
-              lock.chunks.every((chunk) => swept.has(chunk.id)) &&
-              !lockBelongsTo(lock, input, orphanTarget)
-            ) {
+            // Only a lockfile whose every chunk this sweep just deleted is
+            // invalidated: one that also records a row left in place still
+            // describes live rows, and may carry a refresh intent for them.
+            if (lock && lock.chunks.length > 0 && lock.chunks.every((chunk) => swept.has(chunk.id))) {
+              if (!lockBelongsTo(lock, input, orphanTarget)) {
               // Its rows are gone here, but the lockfile names another
               // destination: if that destination is this server under a name this
               // build cannot prove equivalent, the lockfile now vouches for rows
               // that are gone. Deleting it would cost the other destination its
               // refresh intent, so it stays and the run says so.
-              log.warn(
-                `${group.sourcePath}: rows were deleted here, but its lockfile names another destination (${lock.target}); leaving it in place. If that is this server under another name, re-ingest the source with --force — that re-embeds it here and rewrites the lockfile for this destination. Otherwise delete ${lockfilePathFor(group.sourcePath, baseDir)} once you have confirmed what it points at.`,
-              );
-            } else if (lock) {
-              await unlinkLockfile(group.sourcePath, input, orphanTarget, baseDir);
+                log.warn(
+                  `${group.sourcePath}: rows were deleted here, but its lockfile names another destination (${lock.target}); leaving it in place. If that is this server under another name, re-ingest the source with --force — that re-embeds it here and rewrites the lockfile for this destination. Otherwise delete ${lockfilePathFor(group.sourcePath, baseDir)} once you have confirmed what it points at.`,
+                );
+              } else {
+                await unlinkLockfile(group.sourcePath, input, orphanTarget, baseDir);
+              }
             }
-            // Whatever checkpoint vouched for a swept row is dropped with it: a
-            // later run of that source would otherwise resume past a row this
-            // sweep removed and publish a lockfile certifying it.
-            await forgetCompletedChunks(path.resolve(baseDir, group.sourcePath), group.ids);
+
           } finally {
             await lease?.release();
           }
@@ -628,6 +659,36 @@ async function destinationFingerprint(input: SyncInput): Promise<string | undefi
       `cannot fingerprint the ${input.resolved.db} destination (${(err as Error).message}); comparing without it`,
     );
     return undefined;
+  }
+}
+
+/**
+ * Whether the manifest now claims any row the scan classed as an orphan. The scan
+ * runs before this source's lease is taken, so a run that finished in between can
+ * have recorded the source — and whatever it recorded must survive.
+ */
+async function claimsAnyRow(
+  input: SyncInput,
+  baseDir: string,
+  previousClaimed: ReadonlySet<string>,
+  group: { ids: string[]; nativeIds: Array<string | number> },
+): Promise<boolean> {
+  try {
+    const manifest = await readManifest(input.collection, input.resolved.db, baseDir);
+    if (!manifest) return false;
+    const now = new Set<string>();
+    for (const source of manifest.sources) for (const id of source.chunkIds) now.add(id);
+    // Only a claim that appeared since this run started counts: the manifest on
+    // disk is still the one this run was built from, so its own entries are the
+    // rows it already decided about.
+    for (const id of group.ids) {
+      if (now.has(id) && !previousClaimed.has(id)) return true;
+    }
+    return false;
+  } catch {
+    // A manifest this run cannot read is not evidence that the rows are
+    // unclaimed; keeping them is the recoverable direction.
+    return true;
   }
 }
 
