@@ -306,6 +306,15 @@ async function runPipelineLocked(input: PipelineInput, runLock: RunLock): Promis
   // `pending` keeps that intent across runs.
   const newIdSet = new Set(newIds);
   const pendingFromLock = new Set(sameTarget ? previous?.pending ?? [] : []);
+  // A version 1 lockfile names no destination, so it never satisfies
+  // `sameTarget`: its `pending` cannot authorize a delete here. It can still be
+  // a record of a retraction that never landed, and the publish below replaces
+  // the whole lockfile — so an ID whose row may still exist in this collection
+  // has to be carried forward instead of dropped. A v2 lock always records a
+  // fingerprint, so an absent one means exactly "migrated from version 1".
+  const migratedRetractions = new Set(
+    previous && previous.target === undefined ? (previous.pending ?? []) : [],
+  );
   // A refresh a previous run started and never confirmed. Its stored payload is
   // of unknown shape — it may already carry a key this plan no longer emits, and
   // a merging update (Chroma, Qdrant, Pinecone) would keep that key forever — so
@@ -530,7 +539,10 @@ async function runPipelineLocked(input: PipelineInput, runLock: RunLock): Promis
       // Every chunk's stored payload now matches its current metadata, whether it
       // was re-embedded or refreshed in place.
       chunks: chunks.map((c) => ({ id: c.id, meta: c.meta })),
-      pending: [],
+      // Chunks this plan still emits are replaced by this run, so their
+      // retraction is complete. One it no longer emits may still have a row in
+      // the collection — nothing here deleted it — so the intent travels on.
+      pending: [...migratedRetractions].filter((id) => !newIdSet.has(id)),
       // This run carried out every refresh it recorded above, so the intent no
       // longer describes an unfinished write.
       pendingRefresh: [],

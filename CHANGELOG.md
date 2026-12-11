@@ -15,14 +15,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   parsing it with a schema that would drop the fields it carries. A version 1
   lockfile is migrated in memory; its `pending` keeps its meaning, and because it
   names no server, the first run over it re-embeds the source once rather than
-  trusting a destination it cannot identify.
+  trusting a destination it cannot identify — and a retraction that v1 lockfile
+  still recorded is carried into the version 2 file, because the row it names may
+  exist and nothing in that run deleted it.
 - **One run per source.** The pipeline holds an exclusive lease at
   `.auto-embed/<source id>.run.lock.<n>` for the whole run, so two invocations
   over one source can no longer interleave: the second waits for the first to
   publish, then starts from what it published. A lease is reclaimed as soon as
   its holder's process is gone, and after two hours for a lease left by another
-  machine. Ownership is checked before every batch write and once after it, so a
-  holder that loses the lease stops without recording or publishing that batch.
+  machine — and it refreshes its lease while it runs, so a healthy run that lasts
+  longer than that window is not reclaimed out from under itself. Ownership is
+  checked before every batch write and once after it, so a holder that loses the
+  lease stops without recording or publishing that batch. The exception left is a
+  holder suspended past the expiry with a write already in flight: the store
+  mutation it was sending can land, and the post-batch check limits the damage to
+  that mutation — it cannot checkpoint it or publish on top of its successor.
   The one window left needs a holder suspended past the remote expiry with a
   write already in flight; no adapter offers a conditional write to fence it, and
   a re-run with `--force` rewrites the rows.

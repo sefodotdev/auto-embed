@@ -38,6 +38,13 @@ const DEFAULT_WAIT_MS = 10 * 60_000;
 const DEFAULT_POLL_MS = 100;
 /** An empty lease is a writer mid-handshake for this long before it counts as abandoned. */
 const HANDSHAKE_MS = 5_000;
+/**
+ * How often a holder refreshes its lease's timestamp. A lease from another host
+ * cannot be probed, so its freshness is the only evidence it is still working;
+ * a run that lasts longer than the remote expiry would otherwise lose its lease
+ * to a waiter while it is still writing.
+ */
+const HEARTBEAT_MS = 60_000;
 /** How long a lease from another host is respected before it is reclaimed. */
 const REMOTE_LEASE_MS = 2 * 60 * 60_000;
 
@@ -115,8 +122,11 @@ function leaseIsLive(lease: Lease, now: number): boolean {
   // A writer that created its lease but has not filled it in yet.
   if (!holder) return now - lease.mtimeMs < HANDSHAKE_MS;
   if (holder.host === os.hostname()) return pidAlive(holder.pid);
+  // A holder that keeps refreshing its lease is alive however long it has been
+  // running; one that stopped (a crashed machine) ages out from its last touch.
   const startedAt = Date.parse(holder.startedAt);
-  return now - (Number.isFinite(startedAt) ? startedAt : lease.mtimeMs) < REMOTE_LEASE_MS;
+  const born = Number.isFinite(startedAt) ? startedAt : lease.mtimeMs;
+  return now - Math.max(born, lease.mtimeMs) < REMOTE_LEASE_MS;
 }
 
 function leasePath(dir: string, prefix: string, epoch: number): string {
@@ -296,7 +306,20 @@ export async function acquireRunLock(
       for (const lease of listed) {
         if (lease.epoch < next) await fsp.rm(lease.filePath, { force: true }).catch(() => {});
       }
-      return makeLock({ sourcePath, dir, prefix, filePath: mine, holder, epoch });
+      const lock = makeLock({ sourcePath, dir, prefix, filePath: mine, holder, epoch });
+      // Refreshed until release: this is what tells a waiter on another host
+      // that the run it cannot probe is still working.
+      const heartbeat = setInterval(() => {
+        const now = new Date();
+        void fsp.utimes(mine, now, now).catch(() => {});
+      }, HEARTBEAT_MS);
+      heartbeat.unref?.();
+      const release = lock.release.bind(lock);
+      lock.release = async () => {
+        clearInterval(heartbeat);
+        await release();
+      };
+      return lock;
     }
 
     if (!announced) {

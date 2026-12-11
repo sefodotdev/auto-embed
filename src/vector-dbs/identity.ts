@@ -14,12 +14,12 @@ import type { VectorDB } from "./types.js";
  * re-embeds once — idempotent, and never a skip.
  */
 export function canonicalHost(host: string): string {
-  const bare = host.trim();
+  const trimmed = host.trim();
   // A Unix socket directory is a filesystem path, not a hostname: it is
-  // case-sensitive and may contain characters no DNS name can. Only network
-  // names are lowercased.
-  if (bare.startsWith("/")) return bare;
-  return bare.toLowerCase().replace(/^\[(.*)\]$/, "$1");
+  // case-sensitive, may contain characters no DNS name can, and trailing
+  // whitespace is part of the name. It is passed through untouched.
+  if (trimmed.startsWith("/")) return host;
+  return trimmed.toLowerCase().replace(/^\[(.*)\]$/, "$1");
 }
 
 /**

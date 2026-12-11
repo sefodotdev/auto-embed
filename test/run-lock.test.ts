@@ -145,14 +145,20 @@ describe("acquireRunLock", () => {
     );
 
     // Three hours later that lease is reclaimed: a foreign pid cannot be probed,
-    // so nothing may be stuck forever.
-    await writeLease(source, 1, {
-      version: 1,
-      pid: 1,
-      host: "some-other-machine",
-      startedAt: new Date(Date.now() - 3 * 60 * 60_000).toISOString(),
-      token: "elsewhere",
-    });
+    // its holder has stopped refreshing the file, so nothing may be stuck
+    // forever. The age is on the file too, which is the freshness a waiter sees.
+    await writeLease(
+      source,
+      1,
+      {
+        version: 1,
+        pid: 1,
+        host: "some-other-machine",
+        startedAt: new Date(Date.now() - 3 * 60 * 60_000).toISOString(),
+        token: "elsewhere",
+      },
+      3 * 60 * 60_000,
+    );
     const lock = await acquireRunLock(source, { waitMs: 200, pollMs: 5 });
     await lock.release();
   });
@@ -266,6 +272,23 @@ describe("acquireRunLock", () => {
 
     expect(firstEpoch).toBe(1);
     expect(secondEpoch).toBeGreaterThan(firstEpoch);
+  });
+
+  it("keeps a remote lease alive while its holder refreshes it", async () => {
+    const source = path.join(tmp, "long.md");
+    // Started more than the remote expiry ago, but touched just now: the holder
+    // is on another host, so its freshness is the only evidence it still works.
+    await writeLease(source, 1, {
+      version: 1,
+      pid: DEAD_PID,
+      host: "another-host",
+      startedAt: new Date(Date.now() - 3 * 60 * 60_000).toISOString(),
+      token: "remote-runner",
+    });
+
+    await expect(acquireRunLock(source, { waitMs: 150, pollMs: 10 })).rejects.toThrow(
+      /another auto-embed run/i,
+    );
   });
 
   it("lets runs of different sources proceed in parallel", async () => {

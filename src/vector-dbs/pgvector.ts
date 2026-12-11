@@ -75,6 +75,8 @@ function parseConnectionString(url: string): Record<string, unknown> | null {
 function resolveDestination(url: string, env: NodeJS.ProcessEnv): PgDestination | null {
   const parsed = parseConnectionString(url);
   if (!parsed) return null;
+  // No trimming: a socket directory may end in whitespace, and the path is
+  // passed to the client exactly as resolved.
   const first = (...values: Array<string | null | undefined>): string =>
     values.find((value) => value !== undefined && value !== null && value !== "") ?? "";
   const user = first(
