@@ -16,19 +16,80 @@ interface PgClientLike {
 }
 
 interface PgClientCtor {
-  new (config: { connectionString: string }): PgClientLike;
+  new (config: {
+    connectionString: string;
+    user?: string;
+    port?: number;
+    database?: string;
+    options?: string;
+  }): PgClientLike;
 }
 
 const VALID_TABLE = /^[a-z_][a-z0-9_]*$/;
 
 /**
- * Query parameters that can change which server or which table a connection
- * reaches. Anything else (`application_name`, `statement_timeout`, …) is session
- * decoration and stays out of the identity.
+ * Query parameters that can still change which server a connection reaches once
+ * the user, port and database are resolved. Anything else
+ * (`application_name`, `statement_timeout`, …) is session decoration and stays
+ * out of the identity.
  */
-const ADDRESSING_PARAMS = new Set(["host", "hostaddr", "port", "dbname", "options", "search_path"]);
+const ADDRESSING_PARAMS = new Set(["host", "hostaddr", "options", "search_path"]);
 
-/** The user `pg` connects as when neither the URL nor `PGUSER` names one. */
+/**
+ * Everything `pg` fills in around the connection string, resolved exactly as
+ * `pg-connection-string` and `pg` resolve it: a query parameter first, then the
+ * documenting environment variable, then the platform default.
+ */
+interface PgDestination {
+  user: string;
+  host: string;
+  port: string;
+  database: string;
+  /** Startup `options`, which is how `PGOPTIONS` selects a namespace. */
+  options: string;
+  /** Query parameters that are still addressing once the rest is resolved. */
+  params: string;
+}
+
+function resolveDestination(url: string, env: NodeJS.ProcessEnv): PgDestination | null {
+  let u: URL;
+  try {
+    u = new URL(url);
+  } catch {
+    return null;
+  }
+  const query = new URLSearchParams(u.search);
+  const first = (...values: Array<string | undefined>): string =>
+    values.find((value) => value !== undefined && value !== "") ?? "";
+  const user = first(
+    query.get("user") ?? undefined,
+    decodeURIComponent(u.username),
+    env.PGUSER,
+    // `pg`'s own default: `USER` on POSIX, `USERNAME` on Windows.
+    process.platform === "win32" ? env.USERNAME : env.USER,
+    platformUser(),
+  );
+  const options = first(query.get("options") ?? undefined, env.PGOPTIONS);
+  const params = new URLSearchParams();
+  for (const [key, value] of query) {
+    if (ADDRESSING_PARAMS.has(key) && key !== "options") params.set(key, value);
+  }
+  return {
+    user,
+    host: u.hostname,
+    port: first(u.port, query.get("port") ?? undefined, env.PGPORT, "5432"),
+    database: first(
+      decodeURIComponent(u.pathname).replace(/^\/+/, ""),
+      query.get("dbname") ?? undefined,
+      env.PGDATABASE,
+      user,
+    ),
+    options,
+    params: params.toString(),
+  };
+}
+
+/** The account `pg` names last: the platform user, when no variable does. */
 function platformUser(): string {
   try {
     return os.userInfo().username;
@@ -89,29 +150,20 @@ class PgvectorAdapter implements VectorDB {
    * their own schema. The password never is.
    */
   targetIdentity(): string {
-    try {
-      const u = new URL(this.args.url);
-      const env = this.args.env ?? {};
-      const port = u.port || env.PGPORT || "5432";
-      const user = u.username ? decodeURIComponent(u.username) : (env.PGUSER ?? platformUser());
-      const database =
-        decodeURIComponent(u.pathname).replace(/^\/+/, "") || env.PGDATABASE || user;
-      // Only parameters that move the connection or the namespace are part of
-      // the identity. `application_name` and the rest are session decoration: a
-      // changed one is the same destination, and treating it as a move would
-      // skip the deletion of rows the new plan no longer emits.
-      const params = new URLSearchParams(u.search);
-      for (const key of [...params.keys()]) {
-        if (!ADDRESSING_PARAMS.has(key)) params.delete(key);
-      }
-      const query = params.toString();
-      const at = user ? `${encodeURIComponent(user)}@` : "";
-      return `postgres://${at}${canonicalHost(u.hostname)}:${port}/${database}${query ? `?${query}` : ""}`;
-    } catch {
+    const destination = resolveDestination(this.args.url, this.args.env ?? process.env);
+    if (!destination) {
       // A `host=… dbname=…` DSN has no URL form: keep the addressing half and
       // drop anything that looks like a password.
       return this.args.url.replace(/\bpassword\s*=\s*\S+/gi, "password=***");
     }
+    const parts: string[] = [];
+    if (destination.params) parts.push(destination.params);
+    if (destination.options) {
+      parts.push(new URLSearchParams({ options: destination.options }).toString());
+    }
+    const at = destination.user ? `${encodeURIComponent(destination.user)}@` : "";
+    const query = parts.join("&");
+    return `postgres://${at}${canonicalHost(destination.host)}:${destination.port}/${destination.database}${query ? `?${query}` : ""}`;
   }
 
   private async client(): Promise<PgClientLike> {
@@ -126,7 +178,22 @@ class PgvectorAdapter implements VectorDB {
           ExitCode.VectorDb,
         );
       }
-      const client = new pg.Client({ connectionString: this.args.url });
+      // The destination resolved for the fingerprint is the one to connect to:
+      // `pg` would otherwise fill omitted fields from `process.env`, which is not
+      // the environment this adapter was given, and the run would write to one
+      // table while its lockfile names another.
+      const destination = resolveDestination(this.args.url, this.args.env ?? process.env);
+      const client = new pg.Client({
+        connectionString: this.args.url,
+        ...(destination
+          ? {
+              user: destination.user || undefined,
+              port: Number(destination.port) || undefined,
+              database: destination.database || undefined,
+              options: destination.options || undefined,
+            }
+          : {}),
+      });
       try {
         await (client as unknown as { connect(): Promise<void> }).connect();
       } catch (err) {

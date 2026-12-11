@@ -174,6 +174,56 @@ describe("targetFingerprint", () => {
     );
   });
 
+  it("preserves a user selected by the query string", () => {
+    // `pg-connection-string` gives `?user=` precedence over the authority, and
+    // with no PGDATABASE the user *is* the database.
+    expect(
+      createPgvectorAdapter({ url: "postgres://db?user=alice", env: {} }).targetIdentity?.(),
+    ).not.toBe(
+      createPgvectorAdapter({ url: "postgres://db?user=bob", env: {} }).targetIdentity?.(),
+    );
+    expect(
+      createPgvectorAdapter({ url: "postgres://db?user=alice", env: {} }).targetIdentity?.(),
+    ).toBe(
+      createPgvectorAdapter({ url: "postgres://alice@db", env: {} }).targetIdentity?.(),
+    );
+  });
+
+  it("follows pg's environment defaults for the user", () => {
+    // `pg` falls back to USER on POSIX (USERNAME on Windows), not to the account
+    // record; two USERs can reach two databases through one URL.
+    const alice = createPgvectorAdapter({
+      url: "postgres://db",
+      env: { USER: "alice", USERNAME: "alice" },
+    }).targetIdentity?.();
+    const bob = createPgvectorAdapter({
+      url: "postgres://db",
+      env: { USER: "bob", USERNAME: "bob" },
+    }).targetIdentity?.();
+    expect(alice).not.toBe(bob);
+    expect(alice).toBe("postgres://alice@db:5432/alice");
+  });
+
+  it("includes the namespace PGOPTIONS selects", () => {
+    expect(
+      createPgvectorAdapter({ url: "postgres://db/vectors", env: { PGOPTIONS: "-c search_path=one" } })
+        .targetIdentity?.(),
+    ).not.toBe(
+      createPgvectorAdapter({ url: "postgres://db/vectors", env: { PGOPTIONS: "-c search_path=two" } })
+        .targetIdentity?.(),
+    );
+    // A URL `options` wins over the environment, as it does in `pg`.
+    expect(
+      createPgvectorAdapter({
+        url: "postgres://db/vectors?options=-c%20search_path=one",
+        env: { PGOPTIONS: "-c search_path=two" },
+      }).targetIdentity?.(),
+    ).toBe(
+      createPgvectorAdapter({ url: "postgres://db/vectors?options=-c%20search_path=one", env: {} })
+        .targetIdentity?.(),
+    );
+  });
+
   it("ignores pgvector session parameters that are not addressing", () => {
     // A changed `application_name` is the same server and the same table: making
     // it a destination move would skip deleting rows the new plan dropped.

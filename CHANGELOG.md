@@ -59,16 +59,22 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   it — the URL's user, port and database, then `PGUSER`, `PGPORT` and
   `PGDATABASE`, then the platform user — and the role is part of it, because
   unqualified table names resolve through `search_path`, which starts at
-  `"$user"`. Session parameters that move neither the connection nor the
-  namespace (`application_name`, timeouts) stay out of it, so changing one is not
-  a destination move.
+  `"$user"`. A `user` or `dbname` in the URL's query wins over the authority and
+  `PGOPTIONS` joins `options` as namespace-selecting, while session parameters
+  that move neither the connection nor the namespace (`application_name`,
+  timeouts) stay out, so changing one is not a destination move. The connection is
+  opened with that same resolution, so an adapter given a particular environment
+  fingerprints and writes the same table.
 - A source whose rows a sweep or a prune deleted no longer keeps a checkpoint
   claiming them: a retried run embeds them again instead of resuming past rows
   that are gone.
 - The run-lock epoch floor is written on the first acquisition too, so a
   directory that has just been created can never issue epoch `1` twice.
-- A prune unlinks a lockfile under the source's lease, the same one `runPipeline`
-  holds while publishing, instead of in the gap between a read and an `rm`.
+- A prune takes each source's lease *before* it deletes anything — the same lease
+  `runPipeline` holds while publishing — and holds it across the delete, the
+  checkpoint cleanup and the unlink. A source another run is working on is left
+  whole, rows and lockfile alike, rather than losing its rows behind a lockfile
+  that still vouches for them.
 
 ## 2.0.0 — 2026-12-10
 

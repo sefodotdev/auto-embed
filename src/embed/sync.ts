@@ -29,6 +29,13 @@ import { resolveVectorDb, VectorDB } from "../vector-dbs/index.js";
 import { lockfileIntegrityCheck, runPipeline } from "./pipeline.js";
 import { acquireRunLock } from "./run-lock.js";
 
+/**
+ * How long a prune waits for a source another run is working on. It is short on
+ * purpose: the reap is not urgent, and leaving the source for the next run is
+ * always consistent, while deleting rows without the lease is not.
+ */
+const LEASE_WAIT = { waitMs: 2_000, pollMs: 25 };
+
 export interface SyncFileInput {
   file: string;
   /** The plan `embed` would derive for this file, with the collection forced. */
@@ -295,36 +302,56 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
       let db: VectorDB | null = null;
       try {
         for (const candidate of candidates) {
-          if (candidate.ids.length > 0) {
-            db ??= await resolveVectorDb({
-              db: input.resolved.db,
-              config: input.config,
-              env: input.env ?? process.env,
-              local: input.local,
-            });
-            await db.deleteByIds(input.collection, candidate.ids);
-            report.vectorsDeleted += candidate.ids.length;
-            // A checkpoint that still lists a deleted row makes a later run skip
-            // it: the row was written, then removed here, and the resume would
-            // neither embed it again nor notice it is gone.
-            await forgetCompletedChunks(candidate.source.sourcePath, candidate.ids);
-          }
-          pruned.add(candidate.source.sourcePath);
-          report.pruned.push({
-            sourcePath: candidate.source.sourcePath,
-            vectors: candidate.ids.length,
-          });
-          // Its vectors are gone from *this* destination, so a lockfile that
-          // describes it no longer does. Dropping it makes a later re-add
-          // re-embed instead of trusting state whose rows were just deleted. A
-          // lockfile for another destination is that destination's record — and
-          // possibly its only record of an interrupted refresh — so it stays.
-          if (dropLocks.get(candidate.source.sourcePath)) {
-            await dropLockfile(candidate.source.sourcePath, input, runTarget, baseDir);
-          }
-          await persist(
-            [...visitedEntries, ...missingEntries.filter((e) => !pruned.has(e.sourcePath))],
+          // The lease comes first, and covers the delete, the checkpoint cleanup
+          // and the unlink. A prune that deleted rows but then lost the lease
+          // could not invalidate a clean lockfile, and that lockfile would vouch
+          // for rows this run removed. Taking it first means a source another
+          // run is working on is left alone entirely.
+          // A lease it cannot take leaves both the rows and the record alone.
+          const lease = await acquireRunLock(candidate.source.sourcePath, LEASE_WAIT).catch(
+            () => null,
           );
+          if (!lease) {
+            log.warn(
+              `${candidate.source.sourcePath}: another run holds its lease; leaving its rows and lockfile in place for this prune.`,
+            );
+            continue;
+          }
+          try {
+            if (candidate.ids.length > 0) {
+              db ??= await resolveVectorDb({
+                db: input.resolved.db,
+                config: input.config,
+                env: input.env ?? process.env,
+                local: input.local,
+              });
+              await db.deleteByIds(input.collection, candidate.ids);
+              report.vectorsDeleted += candidate.ids.length;
+              // A checkpoint that still lists a deleted row makes a later run
+              // skip it: the row was written, then removed here, and the resume
+              // would neither embed it again nor notice it is gone.
+              await forgetCompletedChunks(candidate.source.sourcePath, candidate.ids);
+            }
+            pruned.add(candidate.source.sourcePath);
+            report.pruned.push({
+              sourcePath: candidate.source.sourcePath,
+              vectors: candidate.ids.length,
+            });
+            // Its vectors are gone from *this* destination, so a lockfile that
+            // describes it no longer does. Dropping it makes a later re-add
+            // re-embed instead of trusting state whose rows were just deleted. A
+            // lockfile for another destination is that destination's record —
+            // and possibly its only record of an interrupted refresh — so it
+            // stays.
+            if (dropLocks.get(candidate.source.sourcePath)) {
+              await unlinkLockfile(candidate.source.sourcePath, input, runTarget, baseDir);
+            }
+            await persist(
+              [...visitedEntries, ...missingEntries.filter((e) => !pruned.has(e.sourcePath))],
+            );
+          } finally {
+            await lease.release();
+          }
         }
       } finally {
         await db?.close?.();
@@ -368,7 +395,58 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
       });
       const orphanTarget = targetFingerprint(db);
       try {
-        if (orphans.ids.length > 0) await db.deleteByIds(input.collection, orphans.ids);
+        // One source at a time, under that source's lease: the delete, the
+        // checkpoint cleanup and the unlink have to be one decision, or a
+        // lockfile that survives can vouch for rows that are gone. A source
+        // whose lease cannot be taken is skipped whole — its rows stay, and so
+        // does its record.
+        for (const group of orphans.groups) {
+          if (group.sourcePath === null) continue;
+          const lease = await acquireRunLock(group.sourcePath, LEASE_WAIT).catch(() => null);
+          if (!lease) {
+            log.warn(
+              `${group.sourcePath}: another run holds its lease; leaving its rows and lockfile in place for this sweep.`,
+            );
+            continue;
+          }
+          try {
+            await db.deleteByIds(input.collection, group.ids);
+            // Whatever checkpoint vouched for a swept row is dropped with it: a
+            // later run of that source would otherwise resume past a row this
+            // sweep removed and publish a lockfile certifying it.
+            await forgetCompletedChunks(path.resolve(baseDir, group.sourcePath), group.ids);
+            // A source whose rows were all deleted still has a lockfile claiming
+            // them. Left in place, the source would come back as "up to date" and
+            // be recorded in the manifest without a single upsert; dropping it
+            // makes a later re-add re-embed, exactly as a pruned source does.
+            // Only a lockfile whose whole chunk set went is dropped: a source
+            // still present can have a stray unclaimed row without losing its
+            // resumable state.
+            //
+            // A lockfile is keyed by source, not by destination, so it is only
+            // this run's to drop when it describes this collection on this
+            // server: the same source synced elsewhere can hold the same chunk
+            // IDs, and its lockfile — including any refresh intent it carries —
+            // must survive a prune that never touched its rows.
+            const lock = await readLockfile(path.resolve(baseDir, group.sourcePath), baseDir);
+            if (!lock || lock.chunks.length === 0) continue;
+            if (!lock.chunks.every((chunk) => group.ids.includes(chunk.id))) continue;
+            if (!lockBelongsTo(lock, input, orphanTarget)) {
+              // Its rows are gone here, but the lockfile names another
+              // destination: if that destination is this server under a name this
+              // build cannot prove equivalent, the lockfile now vouches for rows
+              // that are gone. Deleting it would cost the other destination its
+              // refresh intent, so it stays and the run says so.
+              log.warn(
+                `${group.sourcePath}: rows were deleted here, but its lockfile names another destination (${lock.target}); leaving it in place. If that is this server under another name, re-ingest the source with --force — that re-embeds it here and rewrites the lockfile for this destination. Otherwise delete ${lockfilePathFor(group.sourcePath, baseDir)} once you have confirmed what it points at.`,
+              );
+              continue;
+            }
+            await unlinkLockfile(group.sourcePath, input, orphanTarget, baseDir);
+          } finally {
+            await lease.release();
+          }
+        }
         if (orphans.nativeIds.length > 0) {
           if (typeof db.deleteNativeIds !== "function") {
             throw new AutoEmbedError(
@@ -381,44 +459,6 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
         }
       } finally {
         await db.close?.();
-      }
-      // Whatever checkpoint vouched for a swept row is dropped with it: a later
-      // run of that source would otherwise resume past a row this sweep removed
-      // and publish a lockfile certifying it.
-      for (const group of orphans.groups) {
-        if (group.sourcePath === null) continue;
-        await forgetCompletedChunks(path.resolve(baseDir, group.sourcePath), group.ids);
-      }
-      // A source whose rows were all deleted still has a lockfile claiming
-      // them. Left in place, the source would come back as "up to date" and be
-      // recorded in the manifest without a single upsert; dropping it makes a
-      // later re-add re-embed, exactly as a pruned source does. Only a lockfile
-      // whose whole chunk set went is dropped: a source still present can have
-      // a stray unclaimed row without losing its resumable state.
-      //
-      // A lockfile is keyed by source, not by destination, so it is only this
-      // run's to drop when it describes this collection on this server: the same
-      // source synced elsewhere can hold the same chunk IDs, and its lockfile —
-      // including any refresh intent it carries — must survive a prune that
-      // never touched its rows.
-      const orphanIds = new Set(orphans.ids);
-      for (const group of orphans.groups) {
-        if (group.sourcePath === null) continue;
-        const lock = await readLockfile(path.resolve(baseDir, group.sourcePath), baseDir);
-        if (!lock || lock.chunks.length === 0) continue;
-        if (!lock.chunks.every((chunk) => orphanIds.has(chunk.id))) continue;
-        if (!lockBelongsTo(lock, input, orphanTarget)) {
-          // Its rows are gone here, but the lockfile names another destination:
-          // if that destination is this server under a name this build cannot
-          // prove equivalent, the lockfile now vouches for rows that are gone.
-          // Deleting it would cost the other destination its refresh intent, so
-          // it stays and the run says so.
-          log.warn(
-            `${group.sourcePath}: rows were deleted here, but its lockfile names another destination (${lock.target}); leaving it in place. If that is this server under another name, re-ingest the source with --force — that re-embeds it here and rewrites the lockfile for this destination. Otherwise delete ${lockfilePathFor(group.sourcePath, baseDir)} once you have confirmed what it points at.`,
-          );
-          continue;
-        }
-        await dropLockfile(group.sourcePath, input, orphanTarget, baseDir);
       }
     }
   }
@@ -577,38 +617,21 @@ async function destinationFingerprint(input: SyncInput): Promise<string | undefi
  * that has to be repaired rather than merged over.
  */
 /**
- * Remove a lockfile this run has decided is its own — under the source's lease.
- *
- * The lease is what makes the decision still true at the unlink: it is the same
- * one `runPipeline` holds while it publishes, so no other destination can
- * replace the file between the read and the `rm`. Without it the window is the
- * gap between two syscalls, and what it can destroy is another destination's
- * only record of an interrupted refresh. When the lease cannot be taken this run
- * leaves the lockfile; keeping a stale file is recoverable, losing that record
- * is not.
+ * Remove a lockfile this run has decided is its own. Call it while holding the
+ * source's lease: that is the lease `runPipeline` holds while it publishes, so no
+ * other destination can replace the file between the read and the `rm`. Without
+ * it the window is the gap between two syscalls, and what it can destroy is
+ * another destination's only record of an interrupted refresh.
  */
-async function dropLockfile(
+async function unlinkLockfile(
   sourcePath: string,
   input: SyncInput,
   target: string | undefined,
   baseDir: string,
 ): Promise<void> {
-  let lease;
-  try {
-    lease = await acquireRunLock(sourcePath, { waitMs: 2_000, pollMs: 25 });
-  } catch (err) {
-    log.warn(
-      `${sourcePath}: another run holds its lease (${(err as Error).message}); leaving its lockfile in place.`,
-    );
-    return;
-  }
-  try {
-    const current = await readLockfile(sourcePath, baseDir);
-    if (current !== null && lockBelongsTo(current, input, target)) {
-      await fsp.rm(lockfilePathFor(sourcePath, baseDir), { force: true });
-    }
-  } finally {
-    await lease.release();
+  const current = await readLockfile(sourcePath, baseDir);
+  if (current !== null && lockBelongsTo(current, input, target)) {
+    await fsp.rm(lockfilePathFor(sourcePath, baseDir), { force: true });
   }
 }
 

@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runSync } from "../src/embed/sync.js";
 import { isAutoEmbedError } from "../src/errors.js";
-import { lockfilePathFor, readLockfile } from "../src/lockfile.js";
+import { lockfilePathFor, readLockfile, runLockPathFor } from "../src/lockfile.js";
 import { manifestPathFor, readManifest } from "../src/manifest.js";
 import { heuristicPlan } from "../src/plan/heuristic.js";
 import { EmbedPlan } from "../src/plan/schema.js";
@@ -867,6 +867,40 @@ describe("runSync", () => {
 
     expect(report.pruned.map((entry) => entry.sourcePath)).toEqual(["b.md"]);
     expect(JSON.parse(await fsp.readFile(lockPath, "utf8")).target).toBe("ffffffffffffffff");
+  });
+
+  it("leaves a source another run is working on untouched", async () => {
+    await writeSource("a.md", "# A\n\nalpha body text.\n");
+    const first = installFakes();
+    await runSync(syncInput(["a.md"]));
+    const aIds = await lockIds("a.md");
+    const lockPath = lockfilePathFor(path.join(tmp, "a.md"), tmp);
+
+    // Another run holds this source's lease. Deleting its rows here while it
+    // writes would leave a lockfile that outlives them, so the prune waits and
+    // then leaves the source whole.
+    await fsp.mkdir(path.dirname(runLockPathFor(path.join(tmp, "a.md"))), { recursive: true });
+    await fsp.writeFile(
+      `${runLockPathFor(path.join(tmp, "a.md"))}.1`,
+      JSON.stringify({
+        version: 1,
+        pid: process.pid,
+        host: os.hostname(),
+        startedAt: new Date().toISOString(),
+        token: "another-run",
+      }),
+    );
+
+    await fsp.rm(path.join(tmp, "a.md"));
+    const { db } = installFakes(1536, first.db.rows, first.db.sourcePaths);
+    const report = await runSync(syncInput([], { prune: true, scopes: [tmp] }));
+
+    expect(report.pruned).toEqual([]);
+    expect(db.deleteByIds).not.toHaveBeenCalled();
+    for (const id of aIds) expect(db.rows.has(id)).toBe(true);
+    expect(await readLockfile(path.join(tmp, "a.md"), tmp)).not.toBeNull();
+    expect(await manifestSourcePaths()).toEqual(["a.md"]);
+    expect(lockPath).toContain(".lock.json");
   });
 
   it("refuses an unreadable lockfile before deleting the rows it describes", async () => {
