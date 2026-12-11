@@ -20,8 +20,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `legacyPending`: it is kept as a record of a delete that never landed and never
   authorizes one, so `pending` stays reserved for this destination's own
   unfinished work. Nothing a run does retires an entry, because writing a row
-  here says nothing about the row it named elsewhere; `--prune-orphans` finds
-  those rows and an operator can clear the record.
+  here says nothing about the row it named elsewhere. Recovering those rows is
+  manual and partial: `--prune-orphans` scans one destination, so a row that
+  moved from A to B has to be looked for on A, and the sweep skips IDs the
+  current manifest claims — it cannot find every recorded retraction.
 - **One run per source.** The pipeline holds an exclusive lease at
   `.auto-embed/<source id>.run.lock.<n>` for the whole run, so two invocations
   over one source can no longer interleave: the second waits for the first to
@@ -30,15 +32,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   machine — and it refreshes its lease while it runs, so a healthy run that lasts
   longer than that window is not reclaimed out from under itself. Ownership is
   checked before every batch write and once after it, so a holder that loses the
-  lease stops without recording or publishing that batch. The exception left is a
-  holder suspended past the expiry: a store mutation it had already sent, or
-  dispatches in the moment before its next ownership check, can land. Ownership is
-  asserted before each mutation and again after it, so it can neither checkpoint
-  nor publish over its successor, and no adapter offers a conditional write that
-  would close the gap.
-  The one window left needs a holder suspended past the remote expiry with a
-  write already in flight; no adapter offers a conditional write to fence it, and
-  a re-run with `--force` rewrites the rows.
+  lease stops without recording or publishing that batch. Two windows remain and
+  neither can be fenced through the adapters' APIs. A holder suspended past the
+  expiry can land a store mutation it had already sent, or one it dispatches in
+  the moment before its next ownership check; ownership is asserted before each
+  mutation and again after it, so such a run can neither checkpoint nor publish
+  over its successor. And publication is a check followed by a write: once
+  `assertHeld()` has returned, a remote holder's lease can still expire and a
+  successor publish before this run's lockfile lands, which then replaces the
+  successor's file. No adapter offers a conditional write, and a re-run with
+  `--force` rewrites the affected rows.
 
 ### Fixed
 

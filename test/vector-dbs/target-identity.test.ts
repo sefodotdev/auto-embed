@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createChromaAdapter } from "../../src/vector-dbs/chroma.js";
 import { targetFingerprint } from "../../src/vector-dbs/identity.js";
 import { createPgvectorAdapter } from "../../src/vector-dbs/pgvector.js";
@@ -7,6 +7,31 @@ import { createQdrantAdapter } from "../../src/vector-dbs/qdrant.js";
 import type { VectorDB } from "../../src/vector-dbs/types.js";
 
 const chroma = (url: string) => createChromaAdapter({ url, autoSpawn: false });
+
+/**
+ * The adapter layers an injected environment over the process's own, which is
+ * what `pg` does — so a runner that exports `PGPORT` or `PGOPTIONS` would change
+ * the exact identity strings these tests assert. Each test starts from none of
+ * them and opts in to the ones it is about.
+ */
+const PG_VARS = ["PGHOST", "PGPORT", "PGUSER", "PGPASSWORD", "PGDATABASE", "PGOPTIONS"] as const;
+let saved: Partial<Record<(typeof PG_VARS)[number], string>> = {};
+
+beforeEach(() => {
+  saved = {};
+  for (const key of PG_VARS) {
+    saved[key] = process.env[key];
+    delete process.env[key];
+  }
+});
+
+afterEach(() => {
+  for (const key of PG_VARS) {
+    const value = saved[key];
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+});
 
 describe("targetIdentity", () => {
   it("folds only the spellings that cannot change where a connection lands", () => {

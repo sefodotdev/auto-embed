@@ -1615,10 +1615,11 @@ describe("runPipeline", () => {
     it("never turns a version 1 retraction into a delete on another destination", async () => {
       const file = path.join(tmp, "v1-pending.md");
       await fsp.writeFile(file, twoSections);
-      // An ID the new plan *does* emit: the migration must still keep the
-      // retraction, because a row with that ID on the old destination is not
-      // proved gone by writing one here.
-      const retracted = "0123456789abcdef";
+      // The retraction the interesting case is about: an ID the *new* plan also
+      // emits, taken from the generated chunk set rather than made up.
+      let emitted = "";
+      // A second retraction the current plan never emits.
+      const stray = "ffffffffffffffff";
       {
         const { runPipeline } = await setupPipelineWithFakes();
         await runPipeline({
@@ -1629,21 +1630,23 @@ describe("runPipeline", () => {
           overrides: { collection: "docs" },
         });
         const lock = (await readLockfile(file))!;
-        // A 1.x lock whose delete was recorded but never confirmed. It names no
-        // destination, so this says only that the row was meant to go.
+        emitted = lock.chunks[0]!.id;
+        // A 1.x lock whose deletes were recorded but never confirmed. It names
+        // no destination, so this says only that the rows were meant to go.
         await writeLockfile({
           ...lock,
           version: 1 as unknown as 2,
           target: undefined,
-          pending: [retracted],
+          pending: [emitted, stray],
         });
       }
 
-      // The next run targets another collection, where a row with that ID is
-      // live: a retraction of unknown origin must not delete it.
-      const stored = new Map<string, Record<string, unknown>>([[retracted, { sourcePath: "x" }]]);
-      // The ID is in this plan's chunk set, so a filter on "the new plan emits
-      // it" would drop the record and the row would look accounted for.
+      // The next run targets another collection, where rows with those IDs are
+      // live: a retraction of unknown origin must not delete either of them.
+      const stored = new Map<string, Record<string, unknown>>([
+        [emitted, { sourcePath: "x" }],
+        [stray, { sourcePath: "x" }],
+      ]);
       vi.resetModules();
       const { runPipeline, db } = await setupPipelineWithFakes(4, {
         identity: "srv:8000",
@@ -1658,13 +1661,18 @@ describe("runPipeline", () => {
       });
 
       const lock = (await readLockfile(file))!;
-      expect(lock.version).toBe(2);
+      // The ID this case is about really is emitted by the plan that just ran,
+      // so a filter on "the new plan emits it" would have dropped the record.
+      expect(lock.chunks.map((chunk) => chunk.id)).toContain(emitted);
       expect(lock.pending ?? []).toEqual([]);
-      // Carried as a record, dropped from the authorization.
-      expect(lock.legacyPending).toEqual([retracted]);
-      expect(stored.has(retracted)).toBe(true);
+      // Both records travel on, and neither authorized a delete here.
+      expect([...(lock.legacyPending ?? [])].sort()).toEqual([emitted, stray].sort());
+      expect(stored.has(emitted)).toBe(true);
+      expect(stored.has(stray)).toBe(true);
+      // The emitted ID may legitimately pass through delete-then-upsert, because
+      // this run rewrites it here; the stray one must never be touched.
       for (const call of db.deleteByIds.mock.calls) {
-        expect(call[1] as string[]).not.toContain(retracted);
+        expect(call[1] as string[]).not.toContain(stray);
       }
     });
 
