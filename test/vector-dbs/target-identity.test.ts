@@ -121,9 +121,10 @@ describe("targetFingerprint", () => {
   it("resolves a pgvector destination the way pg resolves it", () => {
     // `pg` falls back to PGDATABASE and then the user name, so a URL without a
     // path sends two roles to two different databases under one fingerprint.
-    expect(createPgvectorAdapter({ url: "postgres://alice@db", env: {} }).targetIdentity?.()).toBe(
-      "postgres://alice@db:5432/alice",
-    );
+    expect(
+      createPgvectorAdapter({ url: "postgres://alice@db", env: { PGDATABASE: "" } })
+        .targetIdentity?.(),
+    ).toBe("postgres://alice@db:5432/alice");
     expect(
       createPgvectorAdapter({ url: "postgres://bob@db", env: {} }).targetIdentity?.(),
     ).not.toBe(createPgvectorAdapter({ url: "postgres://alice@db", env: {} }).targetIdentity?.());
@@ -196,13 +197,16 @@ describe("targetFingerprint", () => {
   it("follows pg's environment defaults for the user", () => {
     // `pg` falls back to USER on POSIX (USERNAME on Windows), not to the account
     // record; two USERs can reach two databases through one URL.
+    // `PGUSER` is cleared explicitly: the injected environment is layered over
+    // the process's own, so a runner that sets PGUSER would otherwise win over
+    // the `USER` this test is about.
     const alice = createPgvectorAdapter({
       url: "postgres://db",
-      env: { USER: "alice", USERNAME: "alice" },
+      env: { PGUSER: "", PGDATABASE: "", USER: "alice", USERNAME: "alice" },
     }).targetIdentity?.();
     const bob = createPgvectorAdapter({
       url: "postgres://db",
-      env: { USER: "bob", USERNAME: "bob" },
+      env: { PGUSER: "", PGDATABASE: "", USER: "bob", USERNAME: "bob" },
     }).targetIdentity?.();
     expect(alice).not.toBe(bob);
     expect(alice).toBe("postgres://alice@db:5432/alice");
