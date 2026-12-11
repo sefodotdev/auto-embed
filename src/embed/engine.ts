@@ -1,4 +1,4 @@
-import { AutoEmbedError, ExitCode } from "../errors.js";
+import { AutoEmbedError, ExitCode, interruptedError } from "../errors.js";
 import { EmbeddingProvider } from "../providers/index.js";
 import { Chunk } from "../chunker/index.js";
 
@@ -165,12 +165,4 @@ export async function embedChunkStream(
 
 function throwIfInterrupted(signal?: AbortSignal): void {
   if (signal?.aborted) throw interruptedError();
-}
-
-function interruptedError(): AutoEmbedError {
-  return new AutoEmbedError(
-    "Ingestion interrupted.",
-    ExitCode.UserConfig,
-    "Re-run the same command to resume from the last committed batch.",
-  );
 }

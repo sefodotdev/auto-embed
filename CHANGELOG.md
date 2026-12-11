@@ -4,6 +4,96 @@ All notable changes to `@seifkhaled/auto-embed` are documented here. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Added
+
+- **Lockfile schema version 2.** A lockfile now records the destination it wrote
+  to — the adapter plus a fingerprint of the server (host:port, which for a local
+  Chroma is its daemon endpoint) — a durable `pendingRefresh` intent for metadata
+  rewrites done in place, and refuses a version it does not understand instead of
+  parsing it with a schema that would drop the fields it carries. A version 1
+  lockfile is migrated in memory; its `pending` keeps its meaning, and because it
+  names no server, the first run over it re-embeds the source once rather than
+  trusting a destination it cannot identify. A retraction that v1 lockfile still
+  recorded — which names no destination — is carried into the version 2 file as
+  `legacyPending`: it is kept as a record of a delete that never landed and never
+  authorizes one, so `pending` stays reserved for this destination's own
+  unfinished work. Nothing a run does retires an entry, because writing a row
+  here says nothing about the row it named elsewhere. Recovering those rows is
+  manual and partial: `--prune-orphans` scans one destination, so a row that
+  moved from A to B has to be looked for on A, and the sweep skips IDs the
+  current manifest claims — it cannot find every recorded retraction.
+- **One run per source.** The pipeline holds an exclusive lease at
+  `.auto-embed/<source id>.run.lock.<n>` for the whole run, so two invocations
+  over one source can no longer interleave: the second waits for the first to
+  publish, then starts from what it published. A lease is reclaimed as soon as
+  its holder's process is gone, and after two hours for a lease left by another
+  machine — and it refreshes its lease while it runs, so a healthy run that lasts
+  longer than that window is not reclaimed out from under itself. Ownership is
+  checked before every batch write and once after it, so a holder that loses the
+  lease stops without recording or publishing that batch. Two windows remain and
+  neither can be fenced through the adapters' APIs. A holder suspended past the
+  expiry can land a store mutation it had already sent, or one it dispatches in
+  the moment before its next ownership check; ownership is asserted before each
+  mutation and again after it, so such a run can neither checkpoint nor publish
+  over its successor. And publication is a check followed by a write: once
+  `assertHeld()` has returned, a remote holder's lease can still expire and a
+  successor publish before this run's lockfile lands, which then replaces the
+  successor's file. No adapter offers a conditional write, and a re-run with
+  `--force` rewrites the affected rows.
+
+### Fixed
+
+- A retried retarget resumes the batches it already wrote. The in-progress job
+  key now carries the destination, so a retarget's checkpoint belongs to the
+  server it was written for: a run that dies mid-retarget continues instead of
+  re-embedding every chunk on each attempt.
+- A repointed vector DB of the same kind with a collection of the same name is no
+  longer mistaken for the previous destination, and rows the old lockfile
+  superseded are no longer deleted on a server this run cannot prove it wrote to.
+- A run that dies after refreshing metadata in place no longer leaves the payload
+  it wrote unrecorded: the intent is written before the refresh, the up-to-date
+  check refuses while it is set, and the next run repairs the row by replacing it.
+  Replacing rather than re-merging is what removes a metadata key the abandoned
+  run added: Chroma, Qdrant and Pinecone merge payload keys on update.
+- A downgrade from a lockfile carrying a replacement intent no longer loses that
+  intent: a build that does not understand the version refuses (exit `5`) rather
+  than rewriting the file without it.
+- A prune no longer deletes a lockfile that belongs to another destination. A
+  lockfile is keyed by source, so the same source synced to two servers has one
+  lockfile, and it may be the second server's only record of an interrupted
+  refresh. `--prune` and `--prune-orphans` now drop a lockfile only when it names
+  this collection on this server; a foreign one is kept, and the orphan sweep
+  says so instead of staying silent.
+- A destination is fingerprinted by the host as written: only case and the
+  brackets around an IPv6 literal are folded, because only the resolver knows
+  where `localhost` lands — it may answer `::1`, where a second listener on the
+  same port serves another database. Folding any spelling into another would let
+  a run report that destination up to date and write nothing; respelling a host
+  instead re-embeds once. A pgvector destination is resolved with `pg`'s own
+  parser and then `pg`'s defaults (`PGUSER`, `PGDATABASE`, `PGPORT`, `PGHOST`,
+  `PGOPTIONS`, then `USER`/`USERNAME` and the platform account), so a query
+  `user`/`port`, a `socket:` URL and an encoded database name all fingerprint as
+  the driver reads them; the path names the database and `?dbname=` does not
+  override it. The role is part of the identity because unqualified table names
+  resolve through `search_path`, which starts at `"$user"`, and the connection is
+  opened from that same resolution, so an adapter given a particular environment
+  cannot fingerprint one destination and write another.
+- A source whose rows a sweep or a prune deleted no longer keeps a checkpoint
+  claiming them: a retried run embeds them again instead of resuming past rows
+  that are gone. A sweep deletes rows by the id the adapter stored them under —
+  never by a re-derived one — and counts only what it actually removed, so
+  `--prune-orphans` no longer reports a source it skipped for its lease. Rows
+  that belong to no source at all are deleted too, by either kind of id.
+- The run-lock epoch floor is written on the first acquisition too, so a
+  directory that has just been created can never issue epoch `1` twice.
+- A prune takes each source's lease *before* it deletes anything — the same lease
+  `runPipeline` holds while publishing — and holds it across the delete, the
+  checkpoint cleanup and the unlink. A source another run is working on is left
+  whole, rows and lockfile alike, rather than losing its rows behind a lockfile
+  that still vouches for them.
+
 ## 2.0.0 — 2026-12-10
 
 A single release makes re-ingestion cheap and deterministic. Chunk identity stops

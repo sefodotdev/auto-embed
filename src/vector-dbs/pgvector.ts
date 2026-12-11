@@ -1,9 +1,14 @@
+import { createRequire } from "node:module";
+import os from "node:os";
 import { AutoEmbedError, ExitCode } from "../errors.js";
 import { Embedded } from "../embed/engine.js";
+import { canonicalHost } from "./identity.js";
 import { CollectionInfo, StoredRow, VectorDB } from "./types.js";
 
 interface PgArgs {
   url: string;
+  /** The environment `pg` itself reads its defaults from. */
+  env?: NodeJS.ProcessEnv;
 }
 
 interface PgClientLike {
@@ -12,10 +17,102 @@ interface PgClientLike {
 }
 
 interface PgClientCtor {
-  new (config: { connectionString: string }): PgClientLike;
+  new (config: {
+    connectionString: string;
+    user?: string;
+    port?: number;
+    database?: string;
+    options?: string;
+  }): PgClientLike;
 }
 
 const VALID_TABLE = /^[a-z_][a-z0-9_]*$/;
+
+/**
+ * The parts of a destination that `pg` resolves for itself. Everything here is
+ * taken from `pg-connection-string`, the parser `pg` uses, so the fingerprint and
+ * the connection cannot disagree: a query `user`/`port`, a `socket:` URL, a
+ * percent-encoded database name, a path that a `dbname` parameter does not
+ * override — all of it resolves the way the driver resolves it.
+ */
+interface PgDestination extends Record<string, unknown> {
+  user: string;
+  host: string;
+  port: string;
+  database: string;
+  options: string;
+}
+
+/**
+ * `pg`'s own parser, loaded synchronously. It is looked up from the application
+ * first (the usual hoisted layout) and then relative to the installed `pg`, which
+ * is where a package manager that nests it leaves it.
+ */
+function parseConnectionString(url: string): Record<string, unknown> | null {
+  const require = createRequire(import.meta.url);
+  const candidates: Array<() => string> = [
+    () => require.resolve("pg-connection-string"),
+    () => createRequire(require.resolve("pg")).resolve("pg-connection-string"),
+  ];
+  for (const resolve of candidates) {
+    try {
+      const mod = require(resolve()) as { parse?: (input: string) => unknown };
+      if (typeof mod.parse === "function") return mod.parse(url) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
+/**
+ * The parsed connection plus the defaults `pg` fills in, in `pg`'s order: the
+ * parsed value, then `PGUSER`/`PGDATABASE`/`PGPORT`/`PGHOST`/`PGOPTIONS`, then
+ * the platform default. An empty parsed value is a field the URL omitted, which
+ * is exactly where the driver reaches for the environment — so an injected
+ * environment and `process.env` have to resolve the same way here.
+ */
+function resolveDestination(url: string, env: NodeJS.ProcessEnv): PgDestination | null {
+  // `pg` reads the process environment for whatever the URL omits, so a caller
+  // that injected only some variables must inherit the rest rather than have
+  // them replaced by platform defaults.
+  env = { ...process.env, ...env };
+  const parsed = parseConnectionString(url);
+  if (!parsed) return null;
+  // No trimming: a socket directory may end in whitespace, and the path is
+  // passed to the client exactly as resolved.
+  const first = (...values: Array<string | null | undefined>): string =>
+    values.find((value) => value !== undefined && value !== null && value !== "") ?? "";
+  const user = first(
+    parsed.user as string,
+    env.PGUSER,
+    // `pg`'s own default: `USER` on POSIX, `USERNAME` on Windows.
+    process.platform === "win32" ? env.USERNAME : env.USER,
+    platformUser(),
+  );
+  return {
+    ...parsed,
+    user,
+    // The parser already decided the database (path, `socket:` `db=`, `%2F`
+    // preserved); only an absent one falls back, and `pg` uses the user then.
+    database: first(parsed.database as string, env.PGDATABASE, user),
+    // One numeric port for the fingerprint and the client: `PGPORT=05432` and
+    // `PGPORT=5432` reach the same server, and a leading zero must not look
+    // like a destination move.
+    port: String(Number(first(parsed.port as string, env.PGPORT, "5432")) || 5432),
+    host: first(parsed.host as string, env.PGHOST, "localhost"),
+    options: first(parsed.options as string, env.PGOPTIONS),
+  };
+}
+
+/** The account `pg` names last: the platform user, when no variable does. */
+function platformUser(): string {
+  try {
+    return os.userInfo().username;
+  } catch {
+    return "";
+  }
+}
 
 function quoteIdent(name: string): string {
   if (!VALID_TABLE.test(name)) {
@@ -53,6 +150,35 @@ class PgvectorAdapter implements VectorDB {
 
   constructor(private readonly args: PgArgs) {}
 
+  /**
+   * Who and where `pg` will actually connect to: the resolved user, host, port
+   * and database, plus the parameters that can redirect the connection or change
+   * which table an unqualified name reaches.
+   *
+   * Every part is a default `pg` fills in, so it has to be resolved the way `pg`
+   * resolves it, or two different destinations share one fingerprint and the
+   * second is reported up to date without a write: the port falls back to
+   * `PGPORT`, the user to `PGUSER` and then the platform user, and the database
+   * to `PGDATABASE` and then the user name.
+   *
+   * The user is part of the destination because the table is unqualified and
+   * `search_path` starts at `"$user"`: two roles can own a same-named table in
+   * their own schema. The password never is.
+   */
+  targetIdentity(): string {
+    const destination = resolveDestination(this.args.url, this.args.env ?? process.env);
+    if (!destination) {
+      // A form `pg`'s parser does not take (a `host=… dbname=…` DSN): keep the
+      // addressing half and drop anything that looks like a password.
+      return this.args.url.replace(/\bpassword\s*=\s*\S+/gi, "password=***");
+    }
+    const at = destination.user ? `${encodeURIComponent(destination.user)}@` : "";
+    const options = destination.options
+      ? `?${new URLSearchParams({ options: destination.options }).toString()}`
+      : "";
+    return `postgres://${at}${canonicalHost(destination.host)}:${destination.port}/${encodeURIComponent(destination.database)}${options}`;
+  }
+
   private async client(): Promise<PgClientLike> {
     if (this.clientPromise) return this.clientPromise;
     this.clientPromise = (async () => {
@@ -65,7 +191,22 @@ class PgvectorAdapter implements VectorDB {
           ExitCode.VectorDb,
         );
       }
-      const client = new pg.Client({ connectionString: this.args.url });
+      // The resolved destination is handed over as a config object rather than
+      // as `connectionString`: `pg` re-parses that string and lets its (possibly
+      // empty) values override the ones passed beside it, then fills the gaps
+      // from `process.env` — which is not the environment this adapter was given.
+      // One resolution for the fingerprint and the connection leaves no gap.
+      const destination = resolveDestination(this.args.url, this.args.env ?? process.env);
+      const client = new pg.Client(
+        destination
+          ? {
+              connectionString: "",
+              ...destination,
+              port: Number(destination.port) || 5432,
+              options: destination.options || undefined,
+            }
+          : { connectionString: this.args.url },
+      );
       try {
         await (client as unknown as { connect(): Promise<void> }).connect();
       } catch (err) {

@@ -6,6 +6,7 @@ import url from "node:url";
 import { AutoEmbedError, ExitCode } from "../errors.js";
 import { Embedded } from "../embed/engine.js";
 import { log } from "../log.js";
+import { canonicalHost } from "./identity.js";
 import { CollectionInfo, StoredRow, VectorDB } from "./types.js";
 
 /** Rows fetched per page when enumerating a collection for orphan pruning. */
@@ -145,9 +146,21 @@ class ChromaAdapter implements VectorDB {
   private clientPromise: Promise<ChromaClientLike> | null = null;
   private child: ChildProcess | null = null;
   private readonly target: ParsedTarget;
+  private readonly identity: string;
 
   constructor(private readonly args: ChromaArgs) {
     this.target = parseTarget(args.url);
+    // The endpoint, for a remote server and for a local one alike. A persist
+    // path does not identify the destination: `--local ./chroma` only decides
+    // what gets spawned when nothing answers on the endpoint, and an already
+    // running daemon is reused for its endpoint regardless of the path it was
+    // started with. Claiming the path as the identity would finger a
+    // destination this adapter does not actually write to.
+    this.identity = `${this.target.ssl ? "https" : "http"}://${canonicalHost(this.target.host)}:${this.target.port}`;
+  }
+
+  targetIdentity(): string {
+    return this.identity;
   }
 
   private async ensureClient(): Promise<ChromaClientLike> {

@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runSync } from "../src/embed/sync.js";
 import { isAutoEmbedError } from "../src/errors.js";
-import { lockfilePathFor, readLockfile } from "../src/lockfile.js";
+import { lockfilePathFor, readLockfile, runLockPathFor } from "../src/lockfile.js";
 import { manifestPathFor, readManifest } from "../src/manifest.js";
 import { heuristicPlan } from "../src/plan/heuristic.js";
 import { EmbedPlan } from "../src/plan/schema.js";
@@ -65,6 +65,8 @@ interface FakeDb {
   scan: ReturnType<typeof vi.fn>;
   deleteNativeIds: ReturnType<typeof vi.fn>;
   close: ReturnType<typeof vi.fn>;
+  /** The destination the adapter reports; absent means it reports none. */
+  targetIdentity?: () => string;
 }
 
 function installFakes(
@@ -650,6 +652,75 @@ describe("runSync", () => {
     expect(error.message).toMatch(/dimensions changed/);
   });
 
+  it("still predicts the integrity refusal when only the destination moved", async () => {
+    await writeSource("a.md", "# A\n\nalpha body text.\n");
+    await runSync(syncInput(["a.md"]));
+
+    // The server is repointed *and* the model changes. The real run is not
+    // forced (its retarget covers collection and DB only), so its integrity
+    // check still refuses; the preview must not turn that into "updated".
+    const { db, provider } = installFakes();
+    db.targetIdentity = () => "http://another-server:8000";
+    const error = await runSync(
+      syncInput(["a.md"], {
+        dryRun: true,
+        files: [
+          {
+            file: "a.md",
+            plan: heuristicPlan({
+              sourcePath: "a.md",
+              embeddingModel: "text-embedding-3-large",
+              db: "chroma",
+              overrides: { collection: COLLECTION, chunkSize: 64, overlap: 0 },
+            }),
+          },
+        ],
+      }),
+    ).catch((err) => err);
+
+    expect(isAutoEmbedError(error)).toBe(true);
+    expect(error.exitCode).toBe(5);
+    expect(error.message).toMatch(/Embedding model changed/);
+    expect(provider.embed).not.toHaveBeenCalled();
+  });
+
+  it("previews a moved destination as updated without a database to fingerprint", async () => {
+    await writeSource("a.md", "# A\n\nalpha body text.\n");
+    await runSync(syncInput(["a.md"]));
+
+    // A dry run may not have a destination to construct at all (no API key, no
+    // URL): it reports what it can instead of failing the report.
+    const { db, provider } = installFakes();
+    db.targetIdentity = () => {
+      throw new Error("no credential");
+    };
+    const report = await runSync(syncInput(["a.md"], { dryRun: true }));
+
+    expect(report.sources).toEqual([
+      expect.objectContaining({ sourcePath: "a.md", status: "unchanged" }),
+    ]);
+    expect(provider.embed).not.toHaveBeenCalled();
+  });
+
+  it("previews a recovered refresh as re-embedded, not kept", async () => {
+    await writeSource("a.md", "# A\n\nalpha body text.\n");
+    await runSync(syncInput(["a.md"]));
+    const lockPath = lockfilePathFor(path.join(tmp, "a.md"), tmp);
+    const lock = JSON.parse(await fsp.readFile(lockPath, "utf8"));
+    lock.pendingRefresh = [lock.chunks[0].id];
+    await fsp.writeFile(lockPath, JSON.stringify(lock, null, 2));
+
+    const { provider } = installFakes();
+    const report = await runSync(syncInput(["a.md"], { dryRun: true }));
+
+    // The real run replaces that row, so the preview must not report it as kept
+    // with its tokens saved.
+    expect(report.sources).toEqual([
+      expect.objectContaining({ sourcePath: "a.md", status: "updated", embeddedCount: 1, tokensReused: 0 }),
+    ]);
+    expect(provider.embed).not.toHaveBeenCalled();
+  });
+
   it("does not predict a refusal for a source with no lockfile", async () => {
     await writeSource("a.md", "# A\n\nalpha body text.\n");
     const { db, provider } = installFakes();
@@ -672,6 +743,212 @@ describe("runSync", () => {
     expect(report.sources).toEqual([
       expect.objectContaining({ sourcePath: "a.md", status: "updated", embeddedCount: 1 }),
     ]);
+  });
+
+  it("keeps another destination's lockfile when pruning orphans", async () => {
+    await writeSource("a.md", "# A\n\nalpha body text.\n");
+    await writeSource("b.md", "# B\n\nbeta body text.\n");
+    const first = installFakes();
+    await runSync(syncInput(["a.md", "b.md"]));
+
+    // Only b.md is recorded now, so a.md's rows are orphans on this endpoint.
+    await fsp.rm(manifestPathFor(COLLECTION, "chroma", tmp), { force: true });
+    const { db } = installFakes(1536, first.db.rows, first.db.sourcePaths);
+    await runSync(syncInput(["b.md"]));
+
+    // a.md also lives on another server: its lockfile names this collection and
+    // the same ids, but a destination this prune never touched.
+    const lockPath = lockfilePathFor(path.join(tmp, "a.md"), tmp);
+    const lock = JSON.parse(await fsp.readFile(lockPath, "utf8"));
+    lock.target = "ffffffffffffffff";
+    await fsp.writeFile(lockPath, JSON.stringify(lock, null, 2));
+
+    const prune = installFakes(1536, db.rows, db.sourcePaths);
+    const report = await runSync(syncInput(["b.md"], { pruneOrphans: true }));
+
+    // The rows were pruned here, but the lockfile belongs to the other server —
+    // and it is the only record of the refresh intent a crashed run left there.
+    expect(report.orphans.map((o) => o.sourcePath)).toEqual(["a.md"]);
+    expect(prune.db.deleteByIds).toHaveBeenCalled();
+    expect(JSON.parse(await fsp.readFile(lockPath, "utf8")).target).toBe("ffffffffffffffff");
+  });
+
+  it("keeps a named destination's lockfile when this run cannot name its own", async () => {
+    await writeSource("a.md", "# A\n\nalpha body text.\n");
+    await runSync(syncInput(["a.md"]));
+
+    // A manifest entry with no ids: pruning it resolves no database, so this run
+    // never learns its own destination. The lockfile still names another one.
+    const manifestPath = manifestPathFor(COLLECTION, "chroma", tmp);
+    const manifest = JSON.parse(await fsp.readFile(manifestPath, "utf8"));
+    manifest.sources = manifest.sources.map((source: { chunkIds: string[] }) => ({
+      ...source,
+      chunkIds: [],
+    }));
+    await fsp.writeFile(manifestPath, JSON.stringify(manifest, null, 2));
+    const lockPath = lockfilePathFor(path.join(tmp, "a.md"), tmp);
+    const lock = JSON.parse(await fsp.readFile(lockPath, "utf8"));
+    lock.target = "ffffffffffffffff";
+    await fsp.writeFile(lockPath, JSON.stringify(lock, null, 2));
+
+    await fsp.rm(path.join(tmp, "a.md"));
+    // resolveVectorDb returning nothing makes the run's own fingerprint unknown.
+    fake.db = null;
+    const report = await runSync(syncInput([], { prune: true, scopes: [tmp] }));
+
+    expect(report.pruned).toEqual([{ sourcePath: "a.md", vectors: 0 }]);
+    // Nothing proves the lockfile is this destination's, so it is left alone.
+    expect(JSON.parse(await fsp.readFile(lockPath, "utf8")).target).toBe("ffffffffffffffff");
+  });
+
+  it("forgets a swept row's checkpoint so a later run embeds it again", async () => {
+    await writeSource("a.md", "# A\n\nalpha body text.\n");
+    await writeSource("b.md", "# B\n\nbeta body text.\n");
+    const first = installFakes();
+    await runSync(syncInput(["a.md", "b.md"]));
+    const bIds = await lockIds("b.md");
+
+    // A checkpoint vouching for b.md's rows, as a run that died mid-batch leaves.
+    const jobPath = path.join(tmp, ".auto-embed", "jobs", `${"a".repeat(64)}.job.json`);
+    await fsp.mkdir(path.dirname(jobPath), { recursive: true });
+    await fsp.writeFile(
+      jobPath,
+      JSON.stringify({
+        version: 1,
+        jobKey: "a".repeat(64),
+        sourcePath: path.join(tmp, "b.md"),
+        sourceHash: "b".repeat(64),
+        planHash: "c".repeat(64),
+        embeddingProvider: "openai",
+        embeddingModel: MODEL,
+        dimensions: 1536,
+        collection: COLLECTION,
+        vectorDb: "chroma",
+        chunkerVersion: "7",
+        targetChunkIds: bIds,
+        removedChunkIds: [],
+        completedChunkIds: bIds,
+        timestamp: new Date().toISOString(),
+      }),
+    );
+
+    // b.md is out of the manifest, so its rows are orphans on this endpoint.
+    await fsp.rm(manifestPathFor(COLLECTION, "chroma", tmp), { force: true });
+    installFakes(1536, first.db.rows, first.db.sourcePaths);
+    await runSync(syncInput(["a.md"]));
+    const prune = installFakes(1536, first.db.rows, first.db.sourcePaths);
+    await runSync(syncInput(["a.md"], { pruneOrphans: true }));
+    expect(prune.db.deleteByIds).toHaveBeenCalled();
+
+    // The rows are gone, so the checkpoint must not still claim them: a retry of
+    // the job would skip them and publish a lockfile certifying missing rows.
+    const after = JSON.parse(await fsp.readFile(jobPath, "utf8"));
+    expect(after.completedChunkIds).toEqual([]);
+  });
+
+  it("keeps a lockfile a successor publishes while the prune is deleting", async () => {
+    await writeSource("a.md", "# A\n\nalpha body text.\n");
+    await writeSource("b.md", "# B\n\nbeta body text.\n");
+    const first = installFakes();
+    await runSync(syncInput(["a.md", "b.md"]));
+
+    await fsp.rm(path.join(tmp, "b.md"));
+    const lockPath = lockfilePathFor(path.join(tmp, "b.md"), tmp);
+    const { db } = installFakes(1536, first.db.rows, first.db.sourcePaths);
+    // b.md comes back and is published for another server while this run deletes
+    // its rows here: the prune's preflight compared a lockfile that no longer
+    // exists, so the unlink has to look again before it removes anything.
+    db.deleteByIds.mockImplementation(async () => {
+      const lock = JSON.parse(await fsp.readFile(lockPath, "utf8"));
+      await fsp.writeFile(lockPath, JSON.stringify({ ...lock, target: "ffffffffffffffff" }, null, 2));
+    });
+
+    const report = await runSync(syncInput(["a.md"], { prune: true, scopes: [tmp] }));
+
+    expect(report.pruned.map((entry) => entry.sourcePath)).toEqual(["b.md"]);
+    expect(JSON.parse(await fsp.readFile(lockPath, "utf8")).target).toBe("ffffffffffffffff");
+  });
+
+  it("leaves a source another run is working on untouched", async () => {
+    await writeSource("a.md", "# A\n\nalpha body text.\n");
+    const first = installFakes();
+    await runSync(syncInput(["a.md"]));
+    const aIds = await lockIds("a.md");
+    const lockPath = lockfilePathFor(path.join(tmp, "a.md"), tmp);
+
+    // Another run holds this source's lease. Deleting its rows here while it
+    // writes would leave a lockfile that outlives them, so the prune waits and
+    // then leaves the source whole.
+    await fsp.mkdir(path.dirname(runLockPathFor(path.join(tmp, "a.md"))), { recursive: true });
+    await fsp.writeFile(
+      `${runLockPathFor(path.join(tmp, "a.md"))}.1`,
+      JSON.stringify({
+        version: 1,
+        pid: process.pid,
+        host: os.hostname(),
+        startedAt: new Date().toISOString(),
+        token: "another-run",
+      }),
+    );
+
+    await fsp.rm(path.join(tmp, "a.md"));
+    const { db } = installFakes(1536, first.db.rows, first.db.sourcePaths);
+    const report = await runSync(syncInput([], { prune: true, scopes: [tmp] }));
+
+    expect(report.pruned).toEqual([]);
+    expect(db.deleteByIds).not.toHaveBeenCalled();
+    for (const id of aIds) expect(db.rows.has(id)).toBe(true);
+    expect(await readLockfile(path.join(tmp, "a.md"), tmp)).not.toBeNull();
+    expect(await manifestSourcePaths()).toEqual(["a.md"]);
+    expect(lockPath).toContain(".lock.json");
+  });
+
+  it("refuses an unreadable lockfile before deleting the rows it describes", async () => {
+    await writeSource("a.md", "# A\n\nalpha body text.\n");
+    const first = installFakes();
+    await runSync(syncInput(["a.md"]));
+    const aIds = await lockIds("a.md");
+
+    // A lockfile from a newer build: this one must refuse rather than rewrite
+    // it. The refusal has to come before the delete, or the run dies with the
+    // collection reconciled and the manifest still claiming those rows.
+    const lockPath = lockfilePathFor(path.join(tmp, "a.md"), tmp);
+    const lock = JSON.parse(await fsp.readFile(lockPath, "utf8"));
+    await fsp.writeFile(lockPath, JSON.stringify({ ...lock, version: 3 }, null, 2));
+
+    await fsp.rm(path.join(tmp, "a.md"));
+    const { db } = installFakes(1536, first.db.rows, first.db.sourcePaths);
+    const error = await runSync(syncInput([], { prune: true, scopes: [tmp] })).catch((err) => err);
+
+    expect(isAutoEmbedError(error)).toBe(true);
+    expect(error.exitCode).toBe(5);
+    expect(error.message).toMatch(/schema version 3/);
+    expect(db.deleteByIds).not.toHaveBeenCalled();
+    for (const id of aIds) expect(db.rows.has(id)).toBe(true);
+  });
+
+  it("keeps another destination's lockfile when a manifest prune deletes its rows", async () => {
+    await writeSource("a.md", "# A\n\nalpha body text.\n");
+    await writeSource("b.md", "# B\n\nbeta body text.\n");
+    const first = installFakes();
+    await runSync(syncInput(["a.md", "b.md"]));
+
+    // b.md is synced to another server too: its lockfile names this collection
+    // and carries this collection's ids, but a destination --prune never touched.
+    const lockPath = lockfilePathFor(path.join(tmp, "b.md"), tmp);
+    const lock = JSON.parse(await fsp.readFile(lockPath, "utf8"));
+    lock.target = "ffffffffffffffff";
+    await fsp.writeFile(lockPath, JSON.stringify(lock, null, 2));
+
+    await fsp.rm(path.join(tmp, "b.md"));
+    const { db } = installFakes(1536, first.db.rows, first.db.sourcePaths);
+    const report = await runSync(syncInput(["a.md"], { prune: true, scopes: [tmp] }));
+
+    expect(report.pruned.map((entry) => entry.sourcePath)).toEqual(["b.md"]);
+    expect(db.deleteByIds).toHaveBeenCalled();
+    // The other server's rows are untouched, so its lockfile — possibly the only
+    // record of a refresh interrupted there — must survive this prune.
+    expect(JSON.parse(await fsp.readFile(lockPath, "utf8")).target).toBe("ffffffffffffffff");
   });
 
   it("deletes rows no manifest entry claims when --prune-orphans is set", async () => {
@@ -812,6 +1089,25 @@ describe("runSync", () => {
     expect(report.vectorsWouldDelete).toBe(bIds.length);
     expect(db.deleteByIds).not.toHaveBeenCalled();
   });
+  it("deletes an unattributed row that carries an ordinary id", async () => {
+    await writeSource("a.md", "# A\n\nalpha body text.\n");
+    const first = installFakes();
+    await runSync(syncInput(["a.md"]));
+
+    // A row the collection holds with no source path and a chunk-shaped id: it
+    // belongs to no group a lockfile could speak for, and it still has to go.
+    const stray = "0123456789abcdef";
+    const rows = new Map(first.db.rows);
+    rows.set(stray, COLLECTION);
+    const { db } = installFakes(1536, rows, first.db.sourcePaths);
+    const report = await runSync(syncInput(["a.md"], { pruneOrphans: true }));
+
+    expect(report.orphanVectors).toBe(1);
+    expect(report.orphans).toEqual([{ sourcePath: null, vectors: 1 }]);
+    expect(db.deleteByIds).toHaveBeenCalledWith(COLLECTION, [stray]);
+    expect(db.rows.has(stray)).toBe(false);
+  });
+
   it("deletes a foreign row by the adapter's own id, never a re-derived one", async () => {
     await writeSource("a.md", "# A\n\nalpha body text.\n");
     const first = installFakes();

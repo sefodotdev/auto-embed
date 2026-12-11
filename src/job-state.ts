@@ -20,6 +20,8 @@ export const JobManifestSchema = z.object({
   dimensions: z.number().int().positive(),
   collection: z.string(),
   vectorDb: z.string(),
+  /** Destination fingerprint; absent when the adapter cannot name its server. */
+  target: z.string().optional(),
   /** Chunker identity; a version bump must never resume another version's job. */
   chunkerVersion: z.string(),
   targetChunkIds: z.array(ChunkIdSchema),
@@ -38,6 +40,13 @@ export interface JobSpec {
   dimensions: number;
   collection: string;
   vectorDb: string;
+  /**
+   * The destination fingerprint (adapter plus server), absent when the adapter
+   * cannot name its server. A retarget has to reach a job of its own: its
+   * checkpoint vouches for rows on that server alone, and a retried retarget to
+   * the same destination must be able to resume the batches it already wrote.
+   */
+  target?: string;
   chunkerVersion: string;
   targetChunkIds: readonly string[];
   removedChunkIds: readonly string[];
@@ -58,6 +67,7 @@ export function jobKeyFor(spec: JobSpec): string {
     dimensions: spec.dimensions,
     collection: spec.collection,
     vectorDb: spec.vectorDb,
+    target: spec.target ?? null,
     chunkerVersion: spec.chunkerVersion,
   });
   return crypto.createHash("sha256").update(canonical).digest("hex");
@@ -99,6 +109,7 @@ export async function loadOrCreateJob(
     dimensions: spec.dimensions,
     collection: spec.collection,
     vectorDb: spec.vectorDb,
+    target: spec.target,
     chunkerVersion: spec.chunkerVersion,
     targetChunkIds: [...spec.targetChunkIds],
     removedChunkIds: [...spec.removedChunkIds],

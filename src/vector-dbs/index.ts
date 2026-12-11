@@ -33,7 +33,7 @@ export async function resolveVectorDb(input: ResolveDbInput): Promise<VectorDB> 
           "Set DATABASE_URL or run `auto-embed init`.",
         );
       }
-      return createPgvectorAdapter({ url });
+      return createPgvectorAdapter({ url, env: input.env });
     }
     case "pinecone": {
       const { createPineconeAdapter } = await import("./pinecone.js");
