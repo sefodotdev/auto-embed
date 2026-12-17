@@ -927,7 +927,7 @@ describe("runSync", () => {
     for (const id of aIds) expect(db.rows.has(id)).toBe(true);
   });
 
-  it("keeps another destination's lockfile when a manifest prune deletes its rows", async () => {
+  it("keeps another destination's lockfile, emptied, when a manifest prune deletes its rows", async () => {
     await writeSource("a.md", "# A\n\nalpha body text.\n");
     await writeSource("b.md", "# B\n\nbeta body text.\n");
     const first = installFakes();
@@ -938,6 +938,7 @@ describe("runSync", () => {
     const lockPath = lockfilePathFor(path.join(tmp, "b.md"), tmp);
     const lock = JSON.parse(await fsp.readFile(lockPath, "utf8"));
     lock.target = "ffffffffffffffff";
+    lock.pendingRefresh = [lock.chunks[0].id];
     await fsp.writeFile(lockPath, JSON.stringify(lock, null, 2));
 
     await fsp.rm(path.join(tmp, "b.md"));
@@ -946,9 +947,71 @@ describe("runSync", () => {
 
     expect(report.pruned.map((entry) => entry.sourcePath)).toEqual(["b.md"]);
     expect(db.deleteByIds).toHaveBeenCalled();
-    // The other server's rows are untouched, so its lockfile — possibly the only
-    // record of a refresh interrupted there — must survive this prune.
-    expect(JSON.parse(await fsp.readFile(lockPath, "utf8")).target).toBe("ffffffffffffffff");
+    // The other server's rows here were deleted, so its lockfile must stop
+    // claiming them — but it survives with its destination and the refresh a
+    // crashed run left there, because those are the other server's records.
+    const after = JSON.parse(await fsp.readFile(lockPath, "utf8"));
+    expect(after.target).toBe("ffffffffffffffff");
+    expect(after.pendingRefresh).toEqual([lock.chunks[0].id]);
+    expect(after.chunks).toEqual([]);
+  });
+
+  it("cannot leave a lockfile that reports a source up to date after a prune on another name", async () => {
+    await writeSource("a.md", "# A\n\nalpha body text.\n");
+    await writeSource("b.md", "# B\n\nbeta body text.\n");
+    const first = installFakes();
+    first.db.targetIdentity = () => "http://name-one:8000";
+    await runSync(syncInput(["a.md", "b.md"]));
+    const bIds = await lockIds("b.md");
+
+    // The same collection is reachable under a second name, which fingerprints
+    // differently. The manifest records the adapter and the collection, not the
+    // destination, so a prune under that name reconciles the same rows.
+    await fsp.rm(path.join(tmp, "b.md"));
+    const second = installFakes(1536, first.db.rows, first.db.sourcePaths);
+    second.db.targetIdentity = () => "http://name-two:8000";
+    const report = await runSync(syncInput(["a.md"], { prune: true, scopes: [tmp] }));
+    expect(report.pruned.map((entry) => entry.sourcePath)).toEqual(["b.md"]);
+    for (const id of bIds) expect(second.db.rows.has(id)).toBe(false);
+
+    // b.md's lockfile names the first destination, so this prune cannot delete
+    // it — but it must not go on claiming rows that are gone, or returning to
+    // the first name would report the source up to date with nothing stored.
+    const after = await readLockfile(path.join(tmp, "b.md"), tmp);
+    expect(after!.chunks).toEqual([]);
+
+    await writeSource("b.md", "# B\n\nbeta body text.\n");
+    const third = installFakes(1536, second.db.rows, second.db.sourcePaths);
+    third.db.targetIdentity = () => "http://name-one:8000";
+    const again = await runSync(syncInput(["a.md", "b.md"]));
+    expect(again.sources.map((s) => [s.sourcePath, s.status])).toContainEqual(["b.md", "added"]);
+    expect(third.provider.embed).toHaveBeenCalled();
+    for (const id of bIds) expect(third.db.rows.has(id)).toBe(true);
+  });
+
+  it("keeps a pruned lockfile's legacy retractions", async () => {
+    await writeSource("a.md", "# A\n\nalpha body text.\n");
+    await writeSource("b.md", "# B\n\nbeta body text.\n");
+    const first = installFakes();
+    await runSync(syncInput(["a.md", "b.md"]));
+    const lockPath = lockfilePathFor(path.join(tmp, "b.md"), tmp);
+    const lock = JSON.parse(await fsp.readFile(lockPath, "utf8"));
+    // A migrated version 1 lockfile: the only record of a row it meant to delete
+    // on a destination no v2 run can see.
+    lock.legacyPending = ["0123456789abcdef"];
+    await fsp.writeFile(lockPath, JSON.stringify(lock, null, 2));
+
+    await fsp.rm(path.join(tmp, "b.md"));
+    const { db } = installFakes(1536, first.db.rows, first.db.sourcePaths);
+    const report = await runSync(syncInput(["a.md"], { prune: true, scopes: [tmp] }));
+
+    expect(report.pruned.map((entry) => entry.sourcePath)).toEqual(["b.md"]);
+    expect(db.deleteByIds).toHaveBeenCalled();
+    // This run deleted b.md's rows here, but it cannot prove what the v1 record
+    // intended elsewhere: the file is emptied rather than removed.
+    const after = await readLockfile(path.join(tmp, "b.md"), tmp);
+    expect(after!.legacyPending).toEqual(["0123456789abcdef"]);
+    expect(after!.chunks).toEqual([]);
   });
 
   it("deletes rows no manifest entry claims when --prune-orphans is set", async () => {

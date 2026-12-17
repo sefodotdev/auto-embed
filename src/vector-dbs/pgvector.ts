@@ -147,8 +147,22 @@ function formatVector(vec: number[]): string {
 class PgvectorAdapter implements VectorDB {
   readonly name = "pgvector";
   private clientPromise: Promise<PgClientLike> | null = null;
+  /**
+   * The destination, resolved once when the adapter is built and reused for both
+   * the fingerprint and the connection.
+   *
+   * Resolving twice was a real divergence: `resolveDestination` folds the
+   * injected environment over `process.env` as it is *now*, so an embedding
+   * application that set `PGHOST` while ingestion was awaiting I/O could
+   * fingerprint one server and then connect to another, and the lockfile would
+   * record a destination that never received the rows. One snapshot removes the
+   * window instead of narrowing it.
+   */
+  private readonly destination: PgDestination | null;
 
-  constructor(private readonly args: PgArgs) {}
+  constructor(private readonly args: PgArgs) {
+    this.destination = resolveDestination(args.url, args.env ?? process.env);
+  }
 
   /**
    * Who and where `pg` will actually connect to: the resolved user, host, port
@@ -166,7 +180,7 @@ class PgvectorAdapter implements VectorDB {
    * their own schema. The password never is.
    */
   targetIdentity(): string {
-    const destination = resolveDestination(this.args.url, this.args.env ?? process.env);
+    const destination = this.destination;
     if (!destination) {
       // A form `pg`'s parser does not take (a `host=… dbname=…` DSN): keep the
       // addressing half and drop anything that looks like a password.
@@ -195,8 +209,8 @@ class PgvectorAdapter implements VectorDB {
       // as `connectionString`: `pg` re-parses that string and lets its (possibly
       // empty) values override the ones passed beside it, then fills the gaps
       // from `process.env` — which is not the environment this adapter was given.
-      // One resolution for the fingerprint and the connection leaves no gap.
-      const destination = resolveDestination(this.args.url, this.args.env ?? process.env);
+      // It is the snapshot the fingerprint already used, not a second read.
+      const destination = this.destination;
       const client = new pg.Client(
         destination
           ? {

@@ -13,6 +13,7 @@ import {
   lockfileSourceKey,
   readLegacyLockfile,
   readLockfile,
+  writeLockfile,
 } from "../lockfile.js";
 import {
   CollectionManifest,
@@ -344,18 +345,23 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
               vectors: candidate.ids.length,
             });
             // Its vectors are gone from *this* destination, so a lockfile that
-            // describes it no longer does. Dropping it makes a later re-add
-            // re-embed instead of trusting state whose rows were just deleted. A
-            // lockfile for another destination is that destination's record —
-            // and possibly its only record of an interrupted refresh — so it
-            // stays.
+            // describes it no longer does. It is dropped, or emptied when it
+            // names another destination or carries a retraction record, so a
+            // later re-add re-embeds instead of trusting state whose rows were
+            // just deleted.
             //
             // The decision is taken here, under the lease, and not from the
             // preflight: a source that was missing then can have been restored
             // and published since, and a lockfile that survives this delete
             // would vouch for rows that are gone. The preflight keeps its own
             // job — refusing an unreadable lockfile before anything is deleted.
-            await unlinkLockfile(candidate.source.sourcePath, input, runTarget, baseDir);
+            await retireLockfile(
+              candidate.source.sourcePath,
+              input,
+              runTarget,
+              baseDir,
+              candidate.ids.length,
+            );
             if (candidate.ids.length > 0) {
               // A checkpoint that still lists a deleted row makes a later run
               // skip it: the row was written, then removed here, and the resume
@@ -487,18 +493,10 @@ export async function runSync(input: SyncInput): Promise<SyncReport> {
             // invalidated: one that also records a row left in place still
             // describes live rows, and may carry a refresh intent for them.
             if (lock && lock.chunks.length > 0 && lock.chunks.every((chunk) => swept.has(chunk.id))) {
-              if (!lockBelongsTo(lock, input, orphanTarget)) {
-              // Its rows are gone here, but the lockfile names another
-              // destination: if that destination is this server under a name this
-              // build cannot prove equivalent, the lockfile now vouches for rows
-              // that are gone. Deleting it would cost the other destination its
-              // refresh intent, so it stays and the run says so.
-                log.warn(
-                  `${group.sourcePath}: rows were deleted here, but its lockfile names another destination (${lock.target}); leaving it in place. If that is this server under another name, re-ingest the source with --force — that re-embeds it here and rewrites the lockfile for this destination. Otherwise delete ${lockfilePathFor(group.sourcePath, baseDir)} once you have confirmed what it points at.`,
-                );
-              } else {
-                await unlinkLockfile(group.sourcePath, input, orphanTarget, baseDir);
-              }
+              // Every row this lockfile records is gone from here, so it must not
+              // keep vouching for them — including when it names another
+              // destination, since two names can reach one collection.
+              await retireLockfile(group.sourcePath, input, orphanTarget, baseDir, group.ids.length);
             }
 
           } finally {
@@ -693,28 +691,58 @@ async function claimsAnyRow(
 }
 
 /**
- * Whether a per-source lockfile describes the destination this run just deleted
- * rows from. A lockfile is keyed by source, not by destination, so the same
- * source synced to another collection or server has a lockfile this prune is not
- * entitled to drop: it may be that other destination's only record of a refresh
- * that has to be repaired rather than merged over.
+ * Retire the lockfile of a source whose rows this run just deleted.
+ *
+ * Two limits shape it. A lockfile is keyed by source, not by destination, so one
+ * that names another destination may be that destination's only record of an
+ * interrupted refresh: it is not this run's to delete. And `legacyPending` is the
+ * only ID-level record of an unfinished delete on a destination this build cannot
+ * see, so nothing here may erase it.
+ *
+ * Neither limit is a licence to leave a lockfile vouching for rows that are gone.
+ * Two endpoint names can reach one collection under different fingerprints — the
+ * manifest names the adapter and the collection, not the destination — so a prune
+ * that ran under one name can delete rows another name's lockfile still records,
+ * and that file would report the source up to date on the next run back. So a
+ * lockfile this run cannot remove is emptied of its chunk set instead: the
+ * up-to-date check compares the recorded set against the plan's, and a lock that
+ * records no chunks can only re-embed. Its destination, its pending replacement
+ * and its refresh intent all survive.
+ *
+ * Call it while holding the source's lease: that is the lease `runPipeline` holds
+ * while it publishes, so no other destination can replace the file between the
+ * read and the write. Without it the window is the gap between two syscalls.
  */
-/**
- * Remove a lockfile this run has decided is its own. Call it while holding the
- * source's lease: that is the lease `runPipeline` holds while it publishes, so no
- * other destination can replace the file between the read and the `rm`. Without
- * it the window is the gap between two syscalls, and what it can destroy is
- * another destination's only record of an interrupted refresh.
- */
-async function unlinkLockfile(
+async function retireLockfile(
   sourcePath: string,
   input: SyncInput,
   target: string | undefined,
   baseDir: string,
+  /** Rows this run deleted for the source. Zero means nothing it records went. */
+  deletedRows: number,
 ): Promise<void> {
   const current = await readLockfile(sourcePath, baseDir);
-  if (current !== null && lockBelongsTo(current, input, target)) {
+  if (current === null) return;
+  const owned = lockBelongsTo(current, input, target);
+  const carried = current.legacyPending ?? [];
+  // A lockfile that names another destination and lost no row here is still
+  // accurate about its own server, so it is left exactly as it is.
+  if (!owned && deletedRows === 0) return;
+  // Nothing in it is worth keeping and nothing in it may outlive the rows: the
+  // file goes, so the next run re-embeds from scratch.
+  if (owned && carried.length === 0) {
     await fsp.rm(lockfilePathFor(sourcePath, baseDir), { force: true });
+    return;
+  }
+  await writeLockfile({ ...current, chunks: [] }, baseDir);
+  if (!owned) {
+    log.warn(
+      `${sourcePath}: rows were deleted here, but its lockfile names another destination (${current.target ?? "unknown"}); its chunk set is cleared so no later run can report the source up to date on rows that are gone. Its destination and any recorded refresh or retraction are kept — re-ingest with --force if that name is this server.`,
+    );
+  } else {
+    log.warn(
+      `${sourcePath}: its rows were deleted here; the lockfile is cleared of chunks but kept, because it records ${carried.length} legacy retraction${carried.length === 1 ? "" : "s"} no run here can prove complete.`,
+    );
   }
 }
 

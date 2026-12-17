@@ -320,6 +320,24 @@ describe("targetFingerprint", () => {
     ).not.toContain("hunter2");
   });
 
+  it("fingerprints the destination it resolved once, not a later read of the environment", () => {
+    // `pg` fills a hostless URL's host from the environment. An embedding
+    // application that sets `PGHOST` after this adapter exists must not move the
+    // identity: the fingerprint the lockfile records has to be the server the
+    // client will connect to, and both come from this one snapshot.
+    process.env.PGHOST = "one";
+    const adapter = createPgvectorAdapter({ url: "postgres:///vectors" });
+    const before = adapter.targetIdentity?.();
+    expect(before).toContain("one");
+    process.env.PGHOST = "two";
+    expect(adapter.targetIdentity?.()).toBe(before);
+    // A second adapter built after the change does see the new host, so the
+    // assertion above is the snapshot and not a frozen module-level cache.
+    expect(createPgvectorAdapter({ url: "postgres:///vectors" }).targetIdentity?.()).toContain(
+      "two",
+    );
+  });
+
   it("falls back to the adapter name for an adapter that reports no identity", () => {
     const plain: VectorDB = {
       name: "third-party",
