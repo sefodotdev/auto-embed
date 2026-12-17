@@ -117,6 +117,33 @@ function isMissing(err: unknown): boolean {
   return (err as NodeJS.ErrnoException).code === "ENOENT";
 }
 
+/**
+ * The codes a file raises while it is being removed underneath us, or while
+ * another process holds it open exclusively.
+ *
+ * POSIX reports a vanished file as `ENOENT`. Windows reports a file in
+ * delete-pending state as `EPERM` — another run's `removeOwnLease` or `fsp.rm`
+ * has unlinked it and the directory entry is still settling — and a sharing
+ * violation as `EBUSY`. Both mean the same thing here: the holder is going away,
+ * not that this build has lost the ability to read a live lease. Anything else
+ * (`EIO`, `ENOTDIR`, a permissions problem on the directory) stays inconclusive
+ * and keeps propagating, because reporting "no owner" then would let a live
+ * holder be outranked.
+ */
+function isVanishing(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException).code;
+  return code === "EPERM" || code === "EACCES" || code === "EBUSY";
+}
+
+/**
+ * How many times to re-attempt a read a sharing violation interrupted, and how
+ * long to wait between attempts. Windows' delete-pending window is short, so a
+ * few attempts settle it; a lease that keeps refusing the open is the case
+ * `isVanishing` covers.
+ */
+const READ_ATTEMPTS = 3;
+const READ_RETRY_MS = 20;
+
 function leaseIsLive(lease: Lease, now: number): boolean {
   const holder = lease.holder;
   // A writer that created its lease but has not filled it in yet.
@@ -166,24 +193,35 @@ async function raiseEpochFloor(dir: string, prefix: string, epoch: number): Prom
   }
 }
 
+/**
+ * One filesystem step of `readLease`. A missing file is gone at once; a sharing
+ * code is retried briefly, because Windows' delete-pending window closes in
+ * milliseconds — and is then reported as gone too, since a lease that keeps
+ * refusing the open belongs to a holder that is deleting it.
+ *
+ * Every other code throws: reporting "no owner" on a `EIO` would let a live
+ * holder be outranked by a waiter that simply could not see it.
+ */
+async function attempt<T>(step: () => Promise<T>): Promise<T | undefined> {
+  for (let attemptNo = 1; ; attemptNo++) {
+    try {
+      return await step();
+    } catch (err) {
+      if (isMissing(err)) return undefined;
+      if (!isVanishing(err)) throw err;
+      if (attemptNo >= READ_ATTEMPTS) return undefined;
+      await sleep(READ_RETRY_MS);
+    }
+  }
+}
+
 async function readLease(filePath: string, epoch: number): Promise<Lease | undefined> {
-  let stat;
-  try {
-    stat = await fsp.stat(filePath);
-  } catch (err) {
-    if (isMissing(err)) return undefined;
-    throw err;
-  }
-  let raw: string;
-  try {
-    raw = await fsp.readFile(filePath, "utf8");
-  } catch (err) {
-    // Vanished between stat and read: genuinely gone. Anything else is
-    // inconclusive, and reporting "no owner" would let a live holder be
-    // outranked — so it propagates.
-    if (isMissing(err)) return undefined;
-    throw err;
-  }
+  const stat = await attempt(() => fsp.stat(filePath));
+  if (!stat) return undefined;
+  // Vanished between stat and read: genuinely gone, and on Windows the same
+  // moment reports `EPERM` instead of `ENOENT` — `attempt` handles both.
+  const raw = await attempt(() => fsp.readFile(filePath, "utf8"));
+  if (raw === undefined) return undefined;
   let holder: RunLeaseHolder | undefined;
   try {
     const parsed = JSON.parse(raw) as RunLeaseHolder;

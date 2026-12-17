@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { acquireRunLock } from "../src/embed/run-lock.js";
 import { runLockPathFor } from "../src/lockfile.js";
 
@@ -100,6 +100,69 @@ describe("acquireRunLock", () => {
     await gate.release();
     await waiter;
     expect(order).toEqual(["holder", "waiter"]);
+  });
+
+  it("treats a lease it cannot open because it is being deleted as gone", async () => {
+    const source = path.join(tmp, "doc.md");
+    const lease = await writeLease(source, 1, {
+      version: 1,
+      pid: DEAD_PID,
+      host: os.hostname(),
+      startedAt: new Date().toISOString(),
+      token: "dead-beef",
+    });
+    // Windows reports a lease in delete-pending state as EPERM, not ENOENT: the
+    // holder is releasing it, and a waiter must neither crash nor read that as
+    // "another run is working". The retry sees the file gone on the next attempt.
+    const realRead = fsp.readFile.bind(fsp);
+    let refused = 0;
+    const spy = vi.spyOn(fsp, "readFile").mockImplementation((async (
+      file: Parameters<typeof fsp.readFile>[0],
+      ...rest: unknown[]
+    ) => {
+      if (refused === 0 && String(file) === lease) {
+        refused += 1;
+        throw Object.assign(new Error("EPERM: operation not permitted, open"), { code: "EPERM" });
+      }
+      return (realRead as (...args: unknown[]) => Promise<unknown>)(file, ...rest);
+    }) as typeof fsp.readFile);
+
+    try {
+      const lock = await acquireRunLock(source, { waitMs: 400, pollMs: 5 });
+      await lock.release();
+    } finally {
+      spy.mockRestore();
+    }
+    expect(refused).toBe(1);
+  });
+
+  it("keeps propagating a read error that does not mean the lease is gone", async () => {
+    const source = path.join(tmp, "doc.md");
+    const lease = await writeLease(source, 1, {
+      version: 1,
+      pid: DEAD_PID,
+      host: os.hostname(),
+      startedAt: new Date().toISOString(),
+      token: "dead-beef",
+    });
+    // A lease this run cannot read is not evidence that its holder is done:
+    // treating I/O failure as "no owner" would let a live holder be outranked.
+    const realRead = fsp.readFile.bind(fsp);
+    const spy = vi.spyOn(fsp, "readFile").mockImplementation((async (
+      file: Parameters<typeof fsp.readFile>[0],
+      ...rest: unknown[]
+    ) => {
+      if (String(file) === lease) {
+        throw Object.assign(new Error("EIO: i/o error, read"), { code: "EIO" });
+      }
+      return (realRead as (...args: unknown[]) => Promise<unknown>)(file, ...rest);
+    }) as typeof fsp.readFile);
+
+    try {
+      await expect(acquireRunLock(source, { waitMs: 400, pollMs: 5 })).rejects.toThrow(/EIO/);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it("reclaims the lease of a holder on this machine that is gone", async () => {
