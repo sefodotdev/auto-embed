@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { AutoEmbedError, ExitCode } from "../errors.js";
 import { Embedded } from "../embed/engine.js";
 import { CollectionInfo, StoredRow, VectorDB } from "./types.js";
@@ -70,6 +71,19 @@ class PineconeAdapter implements VectorDB {
   private clientPromise: Promise<PineconeClientLike> | null = null;
 
   constructor(private readonly args: PineconeArgs) {}
+
+  /**
+   * Pinecone's only connection identity is the API key: the project it belongs
+   * to is what decides which indexes exist, and an index's host is only learned
+   * from a network call this method must not make (a dry run calls it too).
+   * So the identity is a domain-separated digest of the key — enough to tell two
+   * projects apart, useless for calling the API, and never stored raw: the
+   * lockfile keeps a hash of this string, not the string.
+   */
+  targetIdentity(): string {
+    const digest = crypto.createHash("sha256").update(`pinecone-api-key\0${this.args.apiKey}`).digest("hex");
+    return `project:${digest.slice(0, 16)}`;
+  }
 
   private async client(): Promise<PineconeClientLike> {
     if (this.clientPromise) return this.clientPromise;

@@ -19,6 +19,19 @@ export class AutoEmbedError extends Error {
   }
 }
 
+/**
+ * The one "the operator asked us to stop" error: the same message and exit code
+ * wherever a stage notices the signal, so an interrupted run looks the same
+ * whether it stopped between batches or while waiting for another run's lease.
+ */
+export function interruptedError(): AutoEmbedError {
+  return new AutoEmbedError(
+    "Ingestion interrupted.",
+    ExitCode.UserConfig,
+    "Re-run the same command to resume from the last committed batch.",
+  );
+}
+
 export function isAutoEmbedError(err: unknown): err is AutoEmbedError {
   return err instanceof AutoEmbedError;
 }

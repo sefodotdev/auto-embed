@@ -24,6 +24,17 @@ export interface StoredRow {
 
 export interface VectorDB {
   readonly name: string;
+  /**
+   * Stable description of the destination this adapter writes to — host:port for
+   * a remote server, the persist path for a local one — so a lockfile can tell
+   * two servers of the same kind apart. Must be answerable from configuration
+   * alone: no network, no credentials in the returned string (a lockfile stores
+   * a hash of it, but the value is also readable in debug logs).
+   *
+   * Optional so a third-party adapter keeps working; without it the lockfile
+   * records the adapter name only, exactly as version 1 did.
+   */
+  targetIdentity?(): string;
   ensureCollection(name: string, dim: number): Promise<void>;
   describeCollection(name: string): Promise<CollectionInfo | null>;
   upsert(collection: string, rows: Embedded[]): Promise<void>;

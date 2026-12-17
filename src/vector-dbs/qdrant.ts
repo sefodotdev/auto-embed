@@ -1,5 +1,6 @@
 import { AutoEmbedError, ExitCode } from "../errors.js";
 import { Embedded } from "../embed/engine.js";
+import { canonicalHost } from "./identity.js";
 import { CollectionInfo, StoredRow, VectorDB } from "./types.js";
 
 interface QdrantArgs {
@@ -78,6 +79,20 @@ class QdrantAdapter implements VectorDB {
   private clientPromise: Promise<QdrantClientLike> | null = null;
 
   constructor(private readonly args: QdrantArgs) {}
+
+  /**
+   * Host and port only: the api key is a credential and is never part of it.
+   * 6333 is the client's default for both schemes, so `https://q.example` and
+   * `https://q.example:6333` are one destination rather than two.
+   */
+  targetIdentity(): string {
+    try {
+      const u = new URL(this.args.url);
+      return `${u.protocol}//${canonicalHost(u.hostname)}:${u.port || "6333"}`;
+    } catch {
+      return this.args.url;
+    }
+  }
 
   private async client(): Promise<QdrantClientLike> {
     if (this.clientPromise) return this.clientPromise;
